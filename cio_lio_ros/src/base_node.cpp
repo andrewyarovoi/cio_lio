@@ -41,7 +41,6 @@
 #include "cio_lio_core/process_timestamps.hpp"
 #include "cio_lio_ros/utils/utils.hpp"
 #include <cio_lio_msgs/msg/voxel_covariance.hpp>
-#include "cio_lio_msgs/msg/map.hpp"
 #include <rcl_interfaces/msg/parameter_descriptor.hpp>
 // other
 #include <algorithm>

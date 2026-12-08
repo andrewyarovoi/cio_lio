@@ -1,9 +1,47 @@
+# ROS 2 / colcon
 **/build/
-**/.cache/
-**/__pycache__/
+**/install/
+**/log/
+**/logs/
 **/results/
-compile_commands.json
-docker_zsh_history.txt
+
+# CMake / C++ build artifacts
+**/CMakeCache.txt
+**/CMakeFiles/
+**/cmake_install.cmake
+**/CTestTestfile.cmake
+**/Testing/
+**/_deps/
 **/__cmake_systeminformation/
-logs/
-docs/.secret
+compile_commands.json
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.d
+*.out
+
+# Python / caches
+**/__pycache__/
+*.py[cod]
+**/.cache/
+.pytest_cache/
+
+# IDE / Editor / Language servers / OS
+.vscode/
+.idea/
+.clangd/
+.ccls-cache/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# ROS bags / runtime logs / temporary files
+*.bag
+*.db3
+*.db3-*
+*.mcap
+*.log
+*.tmp

@@ -52,10 +52,8 @@
 #include <thread>
 #include <tuple>
 // ros
-#include "cio_lio_msgs/msg/map.hpp"
-#include "geometry_msgs/msg/accel_stamped.hpp"
-#include "visualization_msgs/msg/marker_array.hpp"
-#include <geometry_msgs/msg/accel_with_covariance_stamped.hpp>
+#include <cio_lio_msgs/msg/map.hpp>
+#include <geometry_msgs/msg/accel_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/node.hpp>
 #include <rclcpp/node_options.hpp>
@@ -66,7 +64,6 @@
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_broadcaster.h>
 #include <tf2_ros/transform_listener.h>
-#include <Eigen/Eigenvalues>
 namespace cio_lio::ros {
 // Shared helper used by both the threaded and sequential nodes.
 core::ImuControl imu_msg_to_imu_data(const sensor_msgs::msg::Imu& imu_msg);

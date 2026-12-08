@@ -20,7 +20,6 @@
 #include <utility>
 #include <cstdint>
 #include <span>
-#include <stdexcept>
 #include <limits>
 #include "cio_lio_map/covariance_informed_cell.hpp"
 #include "cio_lio_map/voxel_grouping.hpp"

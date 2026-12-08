@@ -37,10 +37,10 @@
 
 #pragma once
 #include <Eigen/Core>
-#include <sophus/se3.hpp>
+#include <tuple>
+#include <vector>
 // ros
 #include <sensor_msgs/msg/point_cloud2.hpp>
-#include <sensor_msgs/point_cloud2_iterator.hpp>
 
 namespace cio_lio::ros::utils {
 std::vector<Eigen::Vector3d> point_cloud2_to_eigen(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg,

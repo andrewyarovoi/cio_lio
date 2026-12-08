@@ -110,7 +110,6 @@ find_package(geometry_msgs REQUIRED CONFIG)
 find_package(rosbag2_cpp REQUIRED CONFIG)
 find_package(rosbag2_storage REQUIRED CONFIG)
 find_package(rclcpp_components REQUIRED CONFIG)
-find_package(visualization_msgs REQUIRED CONFIG)
 find_package(cio_lio_msgs REQUIRED CONFIG)
 
 # library: cio_lio_ros::utils
@@ -174,7 +173,6 @@ target_link_libraries(
          ${sensor_msgs_TARGETS}
          ${std_msgs_TARGETS}
          ${std_srvs_TARGETS}
-         ${visualization_msgs_TARGETS}
          ${cio_lio_msgs_TARGETS}
          rclcpp::rclcpp
          sensor_msgs::sensor_msgs_library
@@ -199,10 +197,6 @@ set_target_properties(cio_lio_offline_node PROPERTIES POSITION_INDEPENDENT_CODE 
 add_executable(cio_lio_bench src/bench.cpp)
 target_link_libraries(cio_lio_bench PRIVATE cio_lio_ros::ros)
 set_target_properties(cio_lio_bench PROPERTIES POSITION_INDEPENDENT_CODE ON)
-
-# executable: the odometry parameter table for the documentation (Task 94, scripts/update_parameter_docs.py)
-add_executable(cio_lio_parameters src/print_parameters.cpp)
-target_link_libraries(cio_lio_parameters PRIVATE cio_lio_core::core)
 
 # component: online_node_component
 add_library(cio_lio_online_node_component SHARED src/online_node.cpp)
@@ -255,12 +249,11 @@ if(NOT CIO_LIO_ROS_USED_FETCH_CONTENT AND CIO_LIO_ROS_CORE_IS_IMPORTED
     geometry_msgs
     rosbag2_cpp
     rosbag2_storage
-    visualization_msgs
     cio_lio_msgs)
 endif()
 
 install(TARGETS cio_lio_online_node_component cio_lio_online_imu_rate_node_component
-                cio_lio_offline_node cio_lio_bench cio_lio_parameters
+                cio_lio_offline_node cio_lio_bench
         LIBRARY DESTINATION lib
         RUNTIME DESTINATION lib/${PROJECT_NAME})
 

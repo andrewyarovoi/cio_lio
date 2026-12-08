@@ -16,17 +16,14 @@
 #include "cio_lio_map/util.hpp"
 #include <bonxai/bonxai.hpp>
 #include <Eigen/Core>
-#include <Eigen/Eigenvalues>
 #include <sophus/se3.hpp>
 #include "cio_lio_map/voxel_cell.hpp"
 
-#include <sys/types.h>
 #include <array>
 #include <cstdint>
 #include <vector>
 #include <utility>
 #include <memory>
-#include <thread>
 
 
 namespace cio_lio::map

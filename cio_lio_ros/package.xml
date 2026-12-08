@@ -23,7 +23,6 @@
   <depend>rosbag2_cpp</depend>
   <depend>rosbag2_storage</depend>
   <depend>rclcpp_components</depend>
-  <depend>visualization_msgs</depend>
   <depend>cio_lio_msgs</depend>
 
   <!-- Task 94: what the launch file imports. RViz (rviz:=true) and the cio_lio_rviz display are optional and not
