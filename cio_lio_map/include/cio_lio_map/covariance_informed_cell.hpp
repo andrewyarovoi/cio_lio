@@ -61,7 +61,13 @@ namespace cio_lio::map {
             // Active or young cells (Task 97) only; a cell with no model contributes nothing.
             void get_contribution(const Eigen::Vector3d& point_local, const Sophus::SE3d& pose, LinearSystem& ls,
                                   const CellModelConfig& config) const;
+            // Fast overload taking precomputed world point and rotation matrix to avoid per-point
+            // quaternion rotation and matrix conversions on the ICP hot path.
+            void get_contribution(const Eigen::Vector3d& point_local, const Eigen::Vector3d& point_world,
+                                  const Eigen::Matrix3d& rotation, LinearSystem& ls,
+                                  const CellModelConfig& config) const;
             double get_distance(const Eigen::Vector3d& point) const;
+            double get_squared_distance(const Eigen::Vector3d& point) const { return (m_mean - point).squaredNorm(); }
             bool isActive() const;
             // Task 97: not active yet, but with a young model (CellModelConfig::young_model): an ICP correspondence
             // only when the map selection admits young cells (CellSelection::ACTIVE_OR_YOUNG).

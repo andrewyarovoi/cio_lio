@@ -49,13 +49,19 @@
 #include <sstream>
 #include <stdexcept>
 // stall diagnosis (m_debug_watchdog_s > 0 only)
+#if defined(__linux__) && defined(SYS_gettid) && defined(SYS_tgkill)
 #include <execinfo.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#define CIO_LIO_HAS_LINUX_WATCHDOG 1
+#else
+#define CIO_LIO_HAS_LINUX_WATCHDOG 0
+#endif
 
 namespace {
 using namespace std::literals;
 
+#if CIO_LIO_HAS_LINUX_WATCHDOG
 long currentTid() { return static_cast<long>(::syscall(SYS_gettid)); }
 
 // Prints the interrupted thread's stack to stderr. backtrace() is not formally async-signal-safe, but it is
@@ -102,6 +108,11 @@ void dumpAllStacks() {
     }
   }
 }
+#else
+long currentTid() { return 0; }
+std::string threadTable() { return {}; }
+void dumpAllStacks() {}
+#endif
 } // namespace
 
 namespace cio_lio::ros {
@@ -109,8 +120,15 @@ namespace cio_lio::ros {
 ThreadedNode::ThreadedNode(const std::string& node_name, const rclcpp::NodeOptions& options) : BaseNode(node_name, options) {
   max_lidar_buffer_size = static_cast<size_t>(node->declare_parameter<int>(
       "async.max_lidar_buffer_size", static_cast<int>(max_lidar_buffer_size)));
+  max_imu_buffer_size = static_cast<size_t>(node->declare_parameter<int>(
+      "async.max_imu_buffer_size", static_cast<int>(max_imu_buffer_size)));
   truth_init_pending = !init_truth_topic.empty();
   m_debug_watchdog_s = node->declare_parameter<double>("debug_watchdog_s", m_debug_watchdog_s);
+  start_workers();
+}
+
+void ThreadedNode::start_workers() {
+  m_workers_running.store(true, std::memory_order_release);
   preprocess_thread = std::jthread([this](const std::stop_token& stop) { preprocess_loop(stop); });
   odometry_thread = std::jthread([this]() { odometry_loop(); });
   if (m_debug_watchdog_s > 0.0) {
@@ -118,17 +136,85 @@ ThreadedNode::ThreadedNode(const std::string& node_name, const rclcpp::NodeOptio
   }
 }
 
+void ThreadedNode::stop_workers() {
+  m_workers_running.store(false, std::memory_order_release);
+  preprocess_thread.request_stop();
+  sync_condition_variable.notify_all();
+  odometry_condition_variable.notify_all();
+  if (m_watchdog_thread.joinable()) {
+    m_watchdog_thread.request_stop();
+    m_watchdog_thread.join();
+  }
+  if (preprocess_thread.joinable()) {
+    preprocess_thread.join();
+  }
+  if (odometry_thread.joinable()) {
+    odometry_thread.join();
+  }
+}
+
+bool ThreadedNode::reset_odometry(std::string& message) {
+  std::unique_lock<std::shared_mutex> pipeline_lock(m_pipeline_mutex);
+  stop_workers();
+  {
+    std::lock_guard<std::mutex> map_lock(local_map_mutex);
+    {
+      std::lock_guard<std::mutex> buffer_lock(buffer_mutex);
+      std::queue<core::ImuControl> empty_imu;
+      std::queue<LidarFrame> empty_lidar;
+      imu_buffer.swap(empty_imu);
+      lidar_buffer.swap(empty_lidar);
+      atomic_can_process.store(false, std::memory_order_release);
+      preprocess_busy.store(false, std::memory_order_release);
+    }
+    {
+      std::lock_guard<std::mutex> odom_lock(odometry_mutex);
+      std::queue<core::LIO::PreprocessedFrame> empty_odom;
+      odometry_queue.swap(empty_odom);
+      odometry_busy.store(false, std::memory_order_release);
+    }
+    truth_init_pending = !init_truth_topic.empty();
+    truth_samples.clear();
+    startup_imu.clear();
+    m_scans_done.store(0, std::memory_order_relaxed);
+    m_preprocess_phase.store(PHASE_IDLE, std::memory_order_relaxed);
+    m_odometry_phase.store(PHASE_IDLE, std::memory_order_relaxed);
+    m_callback_phase.store(PHASE_IDLE, std::memory_order_relaxed);
+    reset_sensor_filters();
+    {
+      std::lock_guard<std::mutex> ext_lock(m_extrinsics_mutex);
+      if (!m_cli_extrinsics_set) {
+        imu_frame = m_param_imu_frame;
+        lidar_frame = m_param_lidar_frame;
+        extrinsics_set.store(false, std::memory_order_release);
+      }
+      if (!m_cli_base2body_set) {
+        extrinsic_base2body = Sophus::SE3d{};
+        m_base2body_is_identity = true;
+        m_base2body_resolved.store(false, std::memory_order_release);
+      }
+    }
+    lio = std::make_unique<core::LIO>(m_lio_config);
+  }
+  start_workers();
+  message = "Odometry reset successfully.";
+  RCLCPP_INFO(node->get_logger(), "%s", message.c_str());
+  return true;
+}
+
 void ThreadedNode::watchdogLoop(const std::stop_token& stop) {
+#if CIO_LIO_HAS_LINUX_WATCHDOG
   {
     // warm up backtrace() (it loads libgcc lazily, which must not happen inside the signal handler)
     std::array<void*, 4> frames{};
     ::backtrace(frames.data(), static_cast<int>(frames.size()));
   }
+#endif
   bool stacks_dumped = false;
   std::uint64_t last_done = m_scans_done.load();
   auto last_progress = std::chrono::steady_clock::now();
   auto last_report = last_progress - std::chrono::hours(1);
-  while (!stop.stop_requested() && atomic_node_running) {
+  while (!stop.stop_requested() && atomic_node_running && m_workers_running) {
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     const auto now = std::chrono::steady_clock::now();
     const std::uint64_t done = m_scans_done.load();
@@ -177,28 +263,41 @@ void ThreadedNode::watchdogLoop(const std::stop_token& stop) {
 }
 
 void ThreadedNode::imu_callback(const sensor_msgs::msg::Imu::ConstSharedPtr& imu_msg) {
+  std::shared_lock<std::shared_mutex> pipeline_lock(m_pipeline_mutex);
   if (!ensure_frame_and_extrinsics(imu_frame, imu_msg->header.frame_id, "IMU")) {
     return;
   }
+  const auto imu_data = validate_and_filter_imu(*imu_msg);
+  if (!imu_data.has_value()) {
+    return;
+  }
   if (truth_init_pending) {
-    startup_imu.push_back(imu_msg_to_imu_data(*imu_msg));
+    startup_imu.push_back(*imu_data);
   }
   if (m_debug_watchdog_s > 0.0 && m_callback_tid.load(std::memory_order_relaxed) == 0) {
     m_callback_tid.store(currentTid());
   }
   m_callback_phase.store(CB_IMU_LOCK, std::memory_order_relaxed);
+  bool can_process = false;
   {
     std::lock_guard lock(buffer_mutex);
-    imu_buffer.emplace(imu_msg_to_imu_data(*imu_msg));
-    atomic_can_process = !lidar_buffer.empty() && imu_buffer.back().time > lidar_buffer.front().timestamps.max;
+    if (max_imu_buffer_size > 0 && imu_buffer.size() >= max_imu_buffer_size) {
+      imu_buffer.pop();
+      RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 5000,
+                           "IMU buffer limit (%zu) reached. Dropping oldest IMU sample.", max_imu_buffer_size);
+    }
+    imu_buffer.push(*imu_data);
+    can_process = !lidar_buffer.empty() && imu_buffer.back().time > lidar_buffer.front().timestamps.max;
+    atomic_can_process.store(can_process, std::memory_order_release);
   }
   m_callback_phase.store(CB_DONE, std::memory_order_relaxed);
-  if (atomic_can_process) {
+  if (can_process) {
     sync_condition_variable.notify_one();
   }
 }
 
 void ThreadedNode::lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& lidar_msg) {
+  std::shared_lock<std::shared_mutex> pipeline_lock(m_pipeline_mutex);
   if (!ensure_frame_and_extrinsics(lidar_frame, lidar_msg->header.frame_id, "LiDAR")) {
     return;
   }
@@ -214,7 +313,17 @@ void ThreadedNode::lidar_callback(const sensor_msgs::msg::PointCloud2::ConstShar
   }
   try {
     m_callback_phase.store(CB_LIDAR_PARSE, std::memory_order_relaxed);
-    const auto [timestamps, scan] = process_lidar_msg(lidar_msg);
+    auto [timestamps, scan] = process_lidar_msg(lidar_msg);
+    if (scan.size() < 10) {
+      RCLCPP_WARN_STREAM(node->get_logger(),
+                         "Dropping LiDAR frame with too few valid points (" << scan.size() << ").");
+      m_callback_phase.store(CB_DONE, std::memory_order_relaxed);
+      return;
+    }
+    if (!validate_lidar_timestamp(timestamps.max)) {
+      m_callback_phase.store(CB_DONE, std::memory_order_relaxed);
+      return;
+    }
     if (truth_init_pending) {
       m_callback_phase.store(CB_TRUTH_INIT, std::memory_order_relaxed);
       const auto init = utils::truthInitAt(truth_samples, startup_imu, core::to_seconds(timestamps.max));
@@ -229,30 +338,34 @@ void ThreadedNode::lidar_callback(const sensor_msgs::msg::PointCloud2::ConstShar
                                                  << init->velocity_body.transpose());
     }
     m_callback_phase.store(CB_LIDAR_LOCK, std::memory_order_relaxed);
+    bool can_process = false;
     {
       std::lock_guard lock(buffer_mutex);
-      lidar_buffer.emplace(timestamps, scan);
-      atomic_can_process = !imu_buffer.empty() && imu_buffer.back().time > lidar_buffer.front().timestamps.max;
+      lidar_buffer.emplace(std::move(timestamps), std::move(scan));
+      can_process = !imu_buffer.empty() && imu_buffer.back().time > lidar_buffer.front().timestamps.max;
+      atomic_can_process.store(can_process, std::memory_order_release);
     }
     m_callback_phase.store(CB_DONE, std::memory_order_relaxed);
-    if (atomic_can_process) {
+    if (can_process) {
       sync_condition_variable.notify_one();
     }
-  } catch (const std::invalid_argument& ex) {
+  } catch (const std::exception& ex) {
     RCLCPP_ERROR_STREAM(node->get_logger(), "Encountered error, dropping frame: Error. " << ex.what());
   }
 }
 
 void ThreadedNode::preprocess_loop(const std::stop_token& stop) {
   m_preprocess_tid.store(currentTid());
-  while (rclcpp::ok() && atomic_node_running) {
+  while (rclcpp::ok() && atomic_node_running && m_workers_running && !stop.stop_requested()) {
     SCOPED_PROFILER("ROS Preprocess Loop");
     m_preprocess_phase.store(PRE_WAIT_DATA, std::memory_order_relaxed);
     std::unique_lock buffer_lock(buffer_mutex);
-    sync_condition_variable.wait(buffer_lock, [this]() { return !atomic_node_running || atomic_can_process; });
+    sync_condition_variable.wait(buffer_lock, [this]() {
+      return !atomic_node_running || !m_workers_running || atomic_can_process.load(std::memory_order_acquire);
+    });
     m_preprocess_phase.store(PRE_ADD_IMU, std::memory_order_relaxed);
-    if (!atomic_node_running) {
-      // node could have been killed after waiting on the cv
+    if (!atomic_node_running || !m_workers_running || stop.stop_requested()) {
+      // node could have been killed or reset after waiting on the cv
       break;
     }
     LidarFrame frame = std::move(lidar_buffer.front());
@@ -265,8 +378,9 @@ void ThreadedNode::preprocess_loop(const std::stop_token& stop) {
       lio->add_imu_measurement(extrinsic_imu2base, imu_data);
     }
     // check if there are more messages buffered already
-    atomic_can_process =
-        !imu_buffer.empty() && !lidar_buffer.empty() && imu_buffer.back().time > lidar_buffer.front().timestamps.max;
+    atomic_can_process.store(
+        !imu_buffer.empty() && !lidar_buffer.empty() && imu_buffer.back().time > lidar_buffer.front().timestamps.max,
+        std::memory_order_release);
     buffer_lock.unlock(); // we dont touch the buffers anymore
 
     try {
@@ -275,13 +389,14 @@ void ThreadedNode::preprocess_loop(const std::stop_token& stop) {
       // preprocessing the next scan while odometry_thread is still finishing this one. Task 95: preprocess() first
       // waits for odometry_thread to commit the previous scan's state, so the overlap is with its map update.
       m_preprocess_phase.store(PRE_PREPROCESS, std::memory_order_relaxed);
-      core::LIO::PreprocessedFrame pre = lio->preprocess(scan, time_vector, stop);
+      core::LIO::PreprocessedFrame pre = lio->preprocess(extrinsic_lidar2base, scan, time_vector, stop);
 
       m_preprocess_phase.store(PRE_WAIT_QUEUE, std::memory_order_relaxed);
       std::unique_lock odometry_lock(odometry_mutex);
-      odometry_condition_variable.wait(
-          odometry_lock, [this]() { return !atomic_node_running || odometry_queue.size() < max_odometry_queue_size; });
-      if (!atomic_node_running) {
+      odometry_condition_variable.wait(odometry_lock, [this]() {
+        return !atomic_node_running || !m_workers_running || odometry_queue.size() < max_odometry_queue_size;
+      });
+      if (!atomic_node_running || !m_workers_running || stop.stop_requested()) {
         preprocess_busy = false;
         break;
       }
@@ -289,7 +404,7 @@ void ThreadedNode::preprocess_loop(const std::stop_token& stop) {
       odometry_lock.unlock();
       odometry_condition_variable.notify_one();
     } catch (const core::PreprocessCancelled&) {
-      // Task 95: shutting down while the previous frame will never be aligned.
+      // Task 95: shutting down or resetting while the previous frame will never be aligned.
       preprocess_busy = false;
       break;
     } catch (const std::invalid_argument& ex) {
@@ -297,19 +412,20 @@ void ThreadedNode::preprocess_loop(const std::stop_token& stop) {
     }
     preprocess_busy = false;
   }
-  atomic_node_running = false;
   odometry_condition_variable.notify_all();
 }
 
 void ThreadedNode::odometry_loop() {
   m_odometry_tid.store(currentTid());
-  while (rclcpp::ok() && atomic_node_running) {
+  while (rclcpp::ok() && atomic_node_running && m_workers_running) {
     SCOPED_PROFILER("ROS Odometry Loop");
     m_odometry_phase.store(ODO_WAIT_FRAME, std::memory_order_relaxed);
     std::unique_lock odometry_lock(odometry_mutex);
-    odometry_condition_variable.wait(odometry_lock, [this]() { return !atomic_node_running || !odometry_queue.empty(); });
-    if (!atomic_node_running) {
-      // node could have been killed after waiting on the cv
+    odometry_condition_variable.wait(odometry_lock, [this]() {
+      return !atomic_node_running || !m_workers_running || !odometry_queue.empty();
+    });
+    if (!atomic_node_running || !m_workers_running) {
+      // node could have been killed or reset after waiting on the cv
       break;
     }
     core::LIO::PreprocessedFrame pre = std::move(odometry_queue.front());
@@ -333,15 +449,11 @@ void ThreadedNode::odometry_loop() {
     m_scans_done.fetch_add(1, std::memory_order_relaxed);
     odometry_busy = false;
   }
-  atomic_node_running = false;
 }
 
 ThreadedNode::~ThreadedNode() {
   atomic_node_running = false;
-  // Task 95: ends a preprocess() waiting for the commit of a frame that odometry_thread will no longer align.
-  preprocess_thread.request_stop();
-  sync_condition_variable.notify_all();
-  odometry_condition_variable.notify_all();
+  stop_workers();
 }
 
 } // namespace cio_lio::ros

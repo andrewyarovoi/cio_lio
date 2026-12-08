@@ -83,7 +83,7 @@ LAUNCH_ARGUMENTS = [
     ("log_level", "info", "ROS log level [debug|info|warn|error|fatal]"),
     ("imu_topic", "", "IMU input topic (required, here or in config_file)"),
     ("lidar_topic", "", "LiDAR PointCloud2 input topic (required, here or in config_file)"),
-    ("base_frame", "", "Frame of the odometry estimate (required, here or in config_file)"),
+    ("base_frame", "os_sensor", "Frame of the odometry estimate (defaults to os_sensor)"),
     ("bag_path", "", "[offline only] ROS bag to process (required with mode:=offline)"),
     ("skip_to_time", "0.0", "[offline only] Skip to this time in the bag [s]"),
 ]
@@ -103,7 +103,7 @@ TOPIC_PARAMETERS = {
     "deskewed_scan_topic": "cio_lio/frame",
     "seq.odom_at_imu_rate_topic": "cio_lio/odom_at_imu_rate",
 }
-REQUIRED = ["imu_topic", "lidar_topic", "base_frame"]
+REQUIRED = ["imu_topic", "lidar_topic"]
 EXTRINSICS = ["extrinsic_lidar2base_quat_xyzw_xyz", "extrinsic_imu2base_quat_xyzw_xyz"]
 # PyYAML reads 1e-4 (an exponent without a dot) as a string.
 EXPONENT_NUMBER = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)[eE][+-]?\d+$")
@@ -229,7 +229,7 @@ def build_parameters(context, params, remappings, mode, odom_at_imu_rate):
     for key in list(params):
         if (key.startswith("seq.") and not is_seq) or \
            ((key.startswith("async.") or key == "debug_watchdog_s") and is_seq) or \
-           (key in ("bag_path", "skip_to_time") and not is_offline):
+           (key in ("bag_path", "skip_to_time", "publish_bag_progress") and not is_offline):
             dropped.append(key)
             params.pop(key)
     if dropped:
@@ -260,21 +260,22 @@ def prepare_rviz_config(rviz_config_file: Path, parameters: dict) -> Path:
         return rviz_config_file
 
     rviz_config_file = Path(get_package_share_directory("cio_lio_ros")) / rviz_config_file
-    base_frame = parameters.get("base_frame", "")
-    odom_frame = parameters.get("odom_frame", "")
-    if not base_frame and not odom_frame:
+    use_body = bool(parameters.get("publish_in_body_frame", False))
+    target_frame = parameters.get("body_frame", "body") if use_body else parameters.get("base_frame", "os_sensor")
+    odom_frame = parameters.get("odom_frame", "odom")
+    if not target_frame and not odom_frame:
         return rviz_config_file
 
     with open(rviz_config_file, "r") as f:
         rviz_cfg = yaml.safe_load(f)
     try:
-        if base_frame:
-            rviz_cfg["Visualization Manager"]["Views"]["Current"]["Target Frame"] = base_frame
+        if target_frame:
+            rviz_cfg["Visualization Manager"]["Views"]["Current"]["Target Frame"] = target_frame
         if odom_frame:
             rviz_cfg["Visualization Manager"]["Global Options"]["Fixed Frame"] = odom_frame
     except Exception as e:
         raise RuntimeError(
-            f"Could not patch RViz config with frames (base_frame={base_frame}, odom_frame={odom_frame}): {e}"
+            f"Could not patch RViz config with frames (target_frame={target_frame}, odom_frame={odom_frame}): {e}"
         )
 
     import tempfile

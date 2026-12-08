@@ -61,7 +61,10 @@ PredictedState predict_absolute(const Sophus::SE3d& state_i_pose, const Eigen::V
 void integrate_dense(const ImuSampleBuffer& samples, const Sophus::SE3d& state_i_pose,
                      const Eigen::Vector3d& state_i_velocity, const Nsec& state_i_time, const Nsec& target_time,
                      const ImuBias& bias, const Eigen::Vector3d& gravity_vec, DenseTrajectoryBuffer& out,
-                     Eigen::Vector3d* end_velocity) {
+                     Eigen::Vector3d* end_velocity,
+                     bool constant_velocity_position,
+                     double min_imu_dt,
+                     double max_imu_dt) {
   out.reset();
   const double t0 = to_seconds(state_i_time);
   out.push_back(t0, state_i_pose);
@@ -69,46 +72,92 @@ void integrate_dense(const ImuSampleBuffer& samples, const Sophus::SE3d& state_i
     *end_velocity = state_i_velocity;
   }
 
-  ImuPreintegratedDelta delta;
+  const double t_target = to_seconds(target_time);
   double last_t = t0;
+  Eigen::Vector3d last_gyro = bias.gyroscope;
+  bool have_sample = false;
+
+  if (constant_velocity_position) {
+    // Safety filter for large LiDAR gaps: position uses constant body-frame velocity while
+    // orientation still integrates the IMU gyroscopes (unless an individual IMU gap itself
+    // exceeds max_imu_dt, in which case orientation is held across that missing IMU gap).
+    Sophus::SO3d R_curr = state_i_pose.so3();
+    Eigen::Vector3d p_curr = state_i_pose.translation();
+    for (const auto& sample : samples.samples()) {
+      if (!sample.acceleration.allFinite() || !sample.angular_velocity.allFinite()) {
+        continue;
+      }
+      const double t = to_seconds(sample.time);
+      const double dt = t - last_t;
+      if (dt <= 0.0 || (min_imu_dt > 0.0 && dt < min_imu_dt)) {
+        continue;
+      }
+      p_curr += R_curr * state_i_velocity * dt;
+      if (max_imu_dt <= 0.0 || dt <= max_imu_dt) {
+        const Eigen::Vector3d w = sample.angular_velocity - bias.gyroscope;
+        R_curr = R_curr * Sophus::SO3d::exp(w * dt);
+        last_gyro = sample.angular_velocity;
+        have_sample = true;
+      }
+      out.push_back(t, Sophus::SE3d(R_curr, p_curr));
+      last_t = t;
+    }
+    const double trailing_dt = t_target - last_t;
+    if (trailing_dt > 0.0) {
+      p_curr += R_curr * state_i_velocity * trailing_dt;
+      if (have_sample && (max_imu_dt <= 0.0 || trailing_dt <= max_imu_dt)) {
+        const Eigen::Vector3d w = last_gyro - bias.gyroscope;
+        R_curr = R_curr * Sophus::SO3d::exp(w * trailing_dt);
+      }
+      out.push_back(t_target, Sophus::SE3d(R_curr, p_curr));
+    }
+    return;
+  }
+
+  ImuPreintegratedDelta delta;
   // Fallback (no samples at all): a net-zero-after-debiasing reading, the closest
   // available substitute for "no information".
   Eigen::Vector3d last_accel = bias.accelerometer;
-  Eigen::Vector3d last_gyro = bias.gyroscope;
   for (const auto& sample : samples.samples()) {
-    const double t = to_seconds(sample.time);
-    const double dt = t - last_t;
-    if (dt <= 0.0) {
-      // Out-of-order/duplicate timestamp -- skip, matching add_imu_measurement()'s own
-      // handling of IMU messages received from the past.
+    if (!sample.acceleration.allFinite() || !sample.angular_velocity.allFinite()) {
       continue;
     }
-    integrate_step(delta, sample.acceleration, sample.angular_velocity, bias, dt);
+    const double t = to_seconds(sample.time);
+    const double dt = t - last_t;
+    if (dt <= 0.0 || (min_imu_dt > 0.0 && dt < min_imu_dt)) {
+      // Out-of-order, duplicate, or artificially close timestamp -- skip.
+      continue;
+    }
+    if (max_imu_dt > 0.0 && dt > max_imu_dt) {
+      // Large IMU dropout: coast at constant world velocity and constant orientation.
+      const Eigen::Vector3d coast_accel =
+          bias.accelerometer - (state_i_pose.so3() * delta.R).inverse() * gravity_vec;
+      integrate_step(delta, coast_accel, bias.gyroscope, bias, dt);
+    } else {
+      integrate_step(delta, sample.acceleration, sample.angular_velocity, bias, dt);
+      last_accel = sample.acceleration;
+      last_gyro = sample.angular_velocity;
+      have_sample = true;
+    }
     const PredictedState predicted = predict_absolute(state_i_pose, state_i_velocity, delta, gravity_vec, t - t0);
     out.push_back(t, predicted.pose);
     if (end_velocity != nullptr) {
       *end_velocity = predicted.velocity;
     }
     last_t = t;
-    last_accel = sample.acceleration;
-    last_gyro = sample.angular_velocity;
   }
 
-  const double t_target = to_seconds(target_time);
   const double trailing_dt = t_target - last_t;
   if (trailing_dt > 0.0) {
-    // No real sample reaches all the way to target_time (the current LiDAR scan's
-    // timestamp) -- zero-order-hold the last real reading forward (or, if there were no
-    // samples at all, the net-zero-after-debiasing fallback above) instead of silently
-    // truncating the trajectory at the last real sample, which would systematically
-    // under-predict motion by whatever happens in this trailing gap. Deliberately NOT a
-    // "zero raw reading" coast: since gravity is cancelled once, over the *full*
-    // total_dt, in predict_absolute (not per-step here), every step -- real or held --
-    // must keep contributing the same raw-reading convention (including gravity's "+g"
-    // at rest) for that single cancellation term to balance correctly; holding the last
-    // real reading naturally preserves whatever convention (at rest or accelerating)
-    // was actually in effect.
-    integrate_step(delta, last_accel, last_gyro, bias, trailing_dt);
+    if (max_imu_dt > 0.0 && trailing_dt > max_imu_dt) {
+      const Eigen::Vector3d coast_accel =
+          bias.accelerometer - (state_i_pose.so3() * delta.R).inverse() * gravity_vec;
+      integrate_step(delta, coast_accel, bias.gyroscope, bias, trailing_dt);
+    } else {
+      const Eigen::Vector3d hold_accel = have_sample ? last_accel : bias.accelerometer;
+      const Eigen::Vector3d hold_gyro = have_sample ? last_gyro : bias.gyroscope;
+      integrate_step(delta, hold_accel, hold_gyro, bias, trailing_dt);
+    }
     const PredictedState predicted =
         predict_absolute(state_i_pose, state_i_velocity, delta, gravity_vec, t_target - t0);
     out.push_back(t_target, predicted.pose);

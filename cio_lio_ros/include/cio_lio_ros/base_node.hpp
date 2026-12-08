@@ -43,6 +43,8 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <shared_mutex>
 #include <rclcpp/publisher.hpp>
 #include <string>
 #include <string_view>
@@ -60,10 +62,10 @@
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <std_msgs/msg/float64.hpp>
+#include <std_srvs/srv/trigger.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_broadcaster.h>
 #include <tf2_ros/transform_listener.h>
-#include <cio_lio_msgs/msg/map.hpp>
 #include <Eigen/Eigenvalues>
 namespace cio_lio::ros {
 // Shared helper used by both the threaded and sequential nodes.
@@ -86,10 +88,14 @@ public:
 
   std::string imu_topic;
   std::string imu_frame = ""; // default: get from the first imu message
+  std::string m_param_imu_frame = "";
   std::string lidar_topic;
   std::string lidar_frame = ""; // default: get from the first lidar message
-  std::string base_frame;
+  std::string m_param_lidar_frame = "";
+  std::string base_frame = "os_sensor";
   std::string odom_frame = "odom";
+  bool publish_in_body_frame = false;
+  std::string body_frame = "body";
   // Task 91: the output topics have fixed relative names (cio_lio/odom, cio_lio/local_map, cio_lio/frame,
   // cio_lio/markers, ...), changed with ROS remapping instead of parameters.
 
@@ -104,14 +110,31 @@ public:
   std::string results_dir = "results";
   std::string run_name = "cio_lio_run";
 
+  bool publish_odom_tf = true;
   bool invert_odom_tf = false;
   bool publish_lidar_acceleration = false;
   bool publish_deskewed_scan = false;
   bool publish_local_map = false;
+  bool publish_map_markers = false;
 
+  core::LIO::Config m_lio_config{};
   Sophus::SE3d extrinsic_imu2base;
   Sophus::SE3d extrinsic_lidar2base;
-  bool extrinsics_set = false;
+  Sophus::SE3d extrinsic_base2body;
+  bool m_cli_extrinsics_set = false;
+  bool m_cli_base2body_set = false;
+  bool m_base2body_is_identity = true;
+  std::atomic<bool> m_base2body_resolved{false};
+  std::atomic<bool> extrinsics_set{false};
+  std::mutex m_extrinsics_mutex;
+
+  std::mutex m_sensor_filter_mutex;
+  core::Nsec m_last_imu_stamp{0};
+  core::Nsec m_last_lidar_stamp{0};
+
+  // Shared lock held by sensor callbacks; exclusive lock held by /reset_odometry.
+  std::shared_mutex m_pipeline_mutex;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reset_service;
 
   std::shared_ptr<tf2_ros::TransformListener> tf_listener;
   std::shared_ptr<tf2_ros::Buffer> tf_buffer;
@@ -170,6 +193,14 @@ public:
                                    const std::string& msg_frame,
                                    std::string_view kind);
 
+  std::optional<core::ImuControl> validate_and_filter_imu(const sensor_msgs::msg::Imu& imu_msg);
+  bool validate_lidar_timestamp(core::Nsec scan_end_stamp);
+  void reset_sensor_filters();
+  virtual bool reset_odometry(std::string& message);
+
+  std::string output_child_frame() const;
+  core::State to_output_frame(const core::State& state) const;
+
   std::tuple<core::Timestamps, core::Vector3dVector>
   process_lidar_msg(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& lidar_msg) const;
 
@@ -189,7 +220,7 @@ public:
   void publish_map_loop();
   void dump_results_to_disk(const std::filesystem::path& results_dir, const std::string& run_name) const;
 
-  ~BaseNode();
+  virtual ~BaseNode();
   BaseNode(const BaseNode&) = delete;
   BaseNode(BaseNode&&) = delete;
   BaseNode& operator=(const BaseNode&) = delete;

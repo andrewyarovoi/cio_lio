@@ -50,6 +50,16 @@ endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/mock_find_package.cmake)
 
+set(CIO_LIO_ROS_USED_FETCH_CONTENT FALSE)
+
 if(CIO_LIO_ROS_FETCH_CONTENT_DEPS)
+  set(CIO_LIO_ROS_USED_FETCH_CONTENT TRUE)
   include(${CMAKE_CURRENT_LIST_DIR}/dependencies/json/nlohmann_json.cmake)
+else()
+  find_package(nlohmann_json QUIET CONFIG)
+  if(NOT nlohmann_json_FOUND)
+    message(STATUS "cio_lio_ros: system nlohmann_json not found; falling back to FetchContent.")
+    set(CIO_LIO_ROS_USED_FETCH_CONTENT TRUE)
+    include(${CMAKE_CURRENT_LIST_DIR}/dependencies/json/nlohmann_json.cmake)
+  endif()
 endif()

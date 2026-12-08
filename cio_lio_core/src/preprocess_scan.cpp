@@ -49,6 +49,9 @@ Vector3dVector clip_scan(const Vector3dVector& frame, const LIO::Config& config)
   const double min_range_sq = config.min_range * config.min_range;
   const double max_range_sq = config.max_range * config.max_range;
   std::for_each(frame.cbegin(), frame.cend(), [&](const auto& point) {
+    if (!point.allFinite()) {
+      return;
+    }
     const double point_range_sq = point.squaredNorm();
     if (point_range_sq > min_range_sq && point_range_sq < max_range_sq) {
       clipped_frame.emplace_back(point);
@@ -67,9 +70,13 @@ std::pair<Vector3dVector, TimestampVector> clip_scan(const Vector3dVector& frame
   const double min_range_sq = config.min_range * config.min_range;
   const double max_range_sq = config.max_range * config.max_range;
   for (size_t i = 0; i < frame.size(); ++i) {
-    const double point_range_sq = frame[i].squaredNorm();
+    const auto& point = frame[i];
+    if (!point.allFinite()) {
+      continue;
+    }
+    const double point_range_sq = point.squaredNorm();
     if (point_range_sq > min_range_sq && point_range_sq < max_range_sq) {
-      clipped_points.emplace_back(frame[i]);
+      clipped_points.emplace_back(point);
       clipped_timestamps.emplace_back(timestamps[i]);
     }
   }

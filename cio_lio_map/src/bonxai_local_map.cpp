@@ -13,7 +13,6 @@
 #include "cio_lio_map/bonxai_local_map.hpp"
 #include "bonxai/bonxai.hpp"
 #include "bonxai/grid_coord.hpp"
-#include <Eigen/src/Core/Matrix.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -72,22 +71,22 @@ namespace cio_lio::map
             return;
         }
         auto phase_start = Clock::now();
-        std::vector<Eigen::Vector3i> coords(count);
+        m_coords.resize(count);
         tbb::parallel_for(tbb::blocked_range<std::size_t>(0, count, kPointGrainSize),
                           [&](const tbb::blocked_range<std::size_t>& range) {
                               for (std::size_t i = range.begin(); i < range.end(); ++i) {
                                   const Bonxai::CoordT coord = voxelgrid_->posToCoord(points[i]);
-                                  coords[i] = Eigen::Vector3i(coord.x, coord.y, coord.z);
+                                  m_coords[i] = Eigen::Vector3i(coord.x, coord.y, coord.z);
                               }
                           });
-        const VoxelGroups groups = groupByVoxel(coords);
+        const VoxelGroups groups = groupByVoxel(m_coords);
         const std::vector<std::uint32_t>& order = groups.order;
         const std::vector<std::size_t>& group_starts = groups.group_starts;
-        std::vector<Eigen::Vector3d> sorted_points(count);
+        m_sorted_points.resize(count);
         tbb::parallel_for(tbb::blocked_range<std::size_t>(0, count, kPointGrainSize),
                           [&](const tbb::blocked_range<std::size_t>& range) {
                               for (std::size_t k = range.begin(); k < range.end(); ++k) {
-                                  sorted_points[k] = points[order[k]];
+                                  m_sorted_points[k] = points[order[k]];
                               }
                           });
         const std::size_t num_groups = group_starts.size() - 1;
@@ -97,10 +96,10 @@ namespace cio_lio::map
         // Cell creation mutates the tree, so it stays serial; leaf storage never moves afterwards,
         // which keeps the collected pointers valid for the parallel per-cell updates below.
         phase_start = Clock::now();
-        std::vector<CellType*> cells(num_groups, nullptr);
+        m_cells.assign(num_groups, nullptr);
         typename Bonxai::VoxelGrid<CellType>::Accessor accessor = voxelgrid_->createAccessor();
         for (std::size_t g = 0; g < num_groups; ++g) {
-            const Eigen::Vector3i& voxel = coords[order[group_starts[g]]];
+            const Eigen::Vector3i& voxel = m_coords[order[group_starts[g]]];
             const Bonxai::CoordT coord{voxel.x(), voxel.y(), voxel.z()};
             CellType* cell = accessor.value(coord);
             if (cell == nullptr) {
@@ -108,7 +107,7 @@ namespace cio_lio::map
                 cell = accessor.value(coord);
                 ++m_last_timing.created;
             }
-            cells[g] = cell;
+            m_cells[g] = cell;
         }
         m_last_timing.cells_ms = elapsedMs(phase_start);
         // Statistics of every cell, then every model: per cell the same operations in the same order as
@@ -118,8 +117,8 @@ namespace cio_lio::map
                           [&](const tbb::blocked_range<std::size_t>& range) {
                               for (std::size_t g = range.begin(); g < range.end(); ++g) {
                                   const std::span<const Eigen::Vector3d> group(
-                                      sorted_points.data() + group_starts[g], group_starts[g + 1] - group_starts[g]);
-                                  cells[g]->addScanGroupStatistics(group);
+                                      m_sorted_points.data() + group_starts[g], group_starts[g + 1] - group_starts[g]);
+                                  m_cells[g]->addScanGroupStatistics(group);
                               }
                           });
         m_last_timing.statistics_ms = elapsedMs(phase_start);
@@ -127,12 +126,12 @@ namespace cio_lio::map
         tbb::parallel_for(tbb::blocked_range<std::size_t>(0, num_groups, kGroupGrainSize),
                           [&](const tbb::blocked_range<std::size_t>& range) {
                               for (std::size_t g = range.begin(); g < range.end(); ++g) {
-                                  cells[g]->update_information(m_cell_config);
+                                  m_cells[g]->update_information(m_cell_config);
                               }
                           });
         m_last_timing.model_ms = elapsedMs(phase_start);
         if constexpr (requires(const CellType& cell) { cell.model(); }) {
-            for (const CellType* cell : cells) {
+            for (const CellType* cell : m_cells) {
                 const auto model = static_cast<std::size_t>(cell->model());
                 if (model < m_last_timing.models.size()) {
                     ++m_last_timing.models[model];
@@ -144,6 +143,8 @@ namespace cio_lio::map
     void BonxaiLocalMap<CellType>::clear()
     {
         voxelgrid_->clear(Bonxai::ClearOption::CLEAR_MEMORY);
+        updates_since_last_release_ = 0;
+        m_last_timing = MapUpdateTiming{};
     }
 
     template <VoxelCellType CellType>
@@ -159,22 +160,24 @@ namespace cio_lio::map
         m_last_timing.points = points.size();
         auto phase_start = Clock::now();
         // Task 33: pure per-point transform, no shared state -- embarrassingly parallel.
-        std::vector<Eigen::Vector3d> transformed_points(points.size());
+        const Eigen::Matrix3d rotation = pose.rotationMatrix();
+        const Eigen::Vector3d translation = pose.translation();
+        m_transformed_points.resize(points.size());
         if (points.size() >= kTransformParallelThreshold) {
             tbb::parallel_for(tbb::blocked_range<size_t>(0, points.size(), 32), [&](const tbb::blocked_range<size_t>& r) {
                 for (size_t i = r.begin(); i < r.end(); ++i) {
-                    transformed_points[i] = pose * points[i];
+                    m_transformed_points[i] = rotation * points[i] + translation;
                 }
             });
         } else {
             for (size_t i = 0; i < points.size(); ++i) {
-                transformed_points[i] = pose * points[i];
+                m_transformed_points[i] = rotation * points[i] + translation;
             }
         }
         m_last_timing.transform_ms = elapsedMs(phase_start);
-        addPointsGrouped(transformed_points);
+        addPointsGrouped(m_transformed_points);
         phase_start = Clock::now();
-        remove_points_far_from_location(pose.translation());
+        remove_points_far_from_location(translation);
         m_last_timing.clip_ms = elapsedMs(phase_start);
         if (++updates_since_last_release_ >= kReleaseMemoryEveryNUpdates) {
             phase_start = Clock::now();
@@ -244,11 +247,12 @@ namespace cio_lio::map
             }
             return farthest_sq <= keep_radius_sq;
         };
+        const double clipping_distance_sq = clipping_distance_ * clipping_distance_;
         const int leaf_bits = static_cast<int>(voxelgrid_->leafBits());
         const int inner_bits = static_cast<int>(voxelgrid_->innetBits());
         const int32_t leaf_mask = (1 << leaf_bits) - 1;
         const int32_t inner_mask = (1 << inner_bits) - 1;
-        std::vector<Bonxai::CoordT> far_cells;
+        m_far_cells.clear();
         const auto& root_map = std::as_const(*voxelgrid_).rootMap();
         for (const auto& [root_origin, inner_grid] : root_map) {
             if (block_within(root_origin, 1 << (leaf_bits + inner_bits))) {
@@ -266,17 +270,25 @@ namespace cio_lio::map
                 const auto& leaf_grid = inner_grid.cell(inner_index);
                 for (auto leaf_it = leaf_grid->mask().beginOn(); leaf_it; ++leaf_it) {
                     const int32_t leaf_index = *leaf_it;
-                    if (leaf_grid->cell(leaf_index).get_distance(origin) > clipping_distance_) {
-                        far_cells.push_back({leaf_origin.x | (leaf_index & leaf_mask),
-                                             leaf_origin.y | ((leaf_index >> leaf_bits) & leaf_mask),
-                                             leaf_origin.z | ((leaf_index >> (2 * leaf_bits)) & leaf_mask)});
+                    const CellType& leaf_cell = leaf_grid->cell(leaf_index);
+                    const bool is_far = [&]() {
+                        if constexpr (requires { { leaf_cell.get_squared_distance(origin) } -> std::same_as<double>; }) {
+                            return leaf_cell.get_squared_distance(origin) > clipping_distance_sq;
+                        } else {
+                            return leaf_cell.get_distance(origin) > clipping_distance_;
+                        }
+                    }();
+                    if (is_far) {
+                        m_far_cells.push_back({leaf_origin.x | (leaf_index & leaf_mask),
+                                               leaf_origin.y | ((leaf_index >> leaf_bits) & leaf_mask),
+                                               leaf_origin.z | ((leaf_index >> (2 * leaf_bits)) & leaf_mask)});
                     }
                 }
             }
         }
         // setCellOff keeps the content, which addPointsGrouped() overwrites with a fresh cell if the voxel is reused.
         typename Bonxai::VoxelGrid<CellType>::Accessor accessor = voxelgrid_->createAccessor();
-        for (const Bonxai::CoordT& coord : far_cells) {
+        for (const Bonxai::CoordT& coord : m_far_cells) {
             accessor.setCellOff(coord);
         }
     }
@@ -286,18 +298,34 @@ namespace cio_lio::map
                                                         double& closest_distance, const CellType** cell,
                                                         CellSelection selection) const
     {
+        return get_closest_neighbor(accessor, point_local, pose.rotationMatrix(), pose.translation(), ls,
+                                    closest_distance, cell, selection);
+    }
+
+    template <VoxelCellType CellType>
+    bool BonxaiLocalMap<CellType>::get_closest_neighbor(ConstAccessor& accessor, const Eigen::Vector3d& point_local,
+                                                        const Eigen::Matrix3d& rotation,
+                                                        const Eigen::Vector3d& translation, LinearSystem& ls,
+                                                        double& closest_distance, const CellType** cell,
+                                                        CellSelection selection) const
+    {
         // Follow-up investigation (2026-08-23, user-requested): the spatial lookup (which voxel(s) to
         // search, distance-to-mean comparisons) is unchanged and still operates in WORLD frame -- only
-        // the final get_contribution() call now takes point_local/pose instead of a pre-transformed
+        // the final get_contribution() call now takes point_local/rotation/point_world instead of a pre-transformed
         // world point, see this method's doc comment in bonxai_local_map.hpp.
-        const CellType* closest_cell = get_closest_cell(accessor, pose * point_local, closest_distance, selection);
+        const Eigen::Vector3d point_world = rotation * point_local + translation;
+        const CellType* closest_cell = get_closest_cell(accessor, point_world, closest_distance, selection);
         if (cell != nullptr) {
             *cell = closest_cell;
         }
         if (closest_cell == nullptr) {
             return false;
         }
-        closest_cell->get_contribution(point_local, pose, ls, m_cell_config);
+        if constexpr (requires { closest_cell->get_contribution(point_local, point_world, rotation, ls, m_cell_config); }) {
+            closest_cell->get_contribution(point_local, point_world, rotation, ls, m_cell_config);
+        } else {
+            closest_cell->get_contribution(point_local, Sophus::SE3d(rotation, translation), ls, m_cell_config);
+        }
         return true;
     }
 

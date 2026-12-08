@@ -36,6 +36,14 @@
 #include <algorithm>
 
 namespace {
+inline void open_bag_with_fallback(rosbag2_cpp::Reader& reader, const std::string& bag_path) {
+  try {
+    reader.open(bag_path);
+  } catch (const std::exception&) {
+    reader.open(rosbag2_storage::StorageOptions{bag_path, "sqlite3"}, rosbag2_cpp::ConverterOptions{"", ""});
+  }
+}
+
 inline auto GetTimestampsFromRosbagSerializedMsg(const rosbag2_storage::SerializedBagMessage& msg) {
 #if RCLCPP_VERSION_GTE(22, 0, 0)
   return std::chrono::nanoseconds(msg.recv_timestamp);
@@ -78,7 +86,7 @@ BufferableBag::BufferableBag(const std::string& bag_path,
       buffer_size_(buffer_size),
       topics_(topics) {
   publish_tf_static(bag_path);
-  bag_reader_->open(bag_path);
+  open_bag_with_fallback(*bag_reader_, bag_path);
   // skip_to_time is an offset from the bag start, not an absolute stamp.
   const auto bag_start = std::chrono::duration_cast<std::chrono::nanoseconds>(
       bag_reader_->get_metadata().starting_time.time_since_epoch());
@@ -105,7 +113,7 @@ BufferableBag::BufferableBag(const std::string& bag_path,
 void BufferableBag::publish_tf_static(const std::string& bag_path) {
   std::cout << "Opening the bag first to publish all the tf_static messages\n";
   rosbag2_cpp::Reader tf_reader;
-  tf_reader.open(bag_path);
+  open_bag_with_fallback(tf_reader, bag_path);
   tf_reader.set_filter(rosbag2_storage::StorageFilter{{"/tf_static"}});
   while (tf_reader.has_next()) {
     const auto msg = tf_reader.read_next();

@@ -44,6 +44,7 @@
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 using cio_lio::core::GRAVITY_MAG;
 using cio_lio::core::ImuControl;
@@ -292,4 +293,99 @@ TEST_CASE("register_scan resets imu_state to optimized pose", "[imu_integration]
   REQUIRE(approx_equal(lio.imu_state.velocity, lio.lidar_state.velocity, 1e-12));
   REQUIRE(approx_equal(lio.imu_state.angular_velocity, lio.lidar_state.angular_velocity, 1e-12));
   REQUIRE(approx_equal(lio.imu_state.linear_acceleration, lio.lidar_state.linear_acceleration, 1e-12));
+}
+
+TEST_CASE("Safety filter: gap > imu_integration_max_gap transitions position to constant velocity while preserving gyro orientation",
+          "[imu_integration][safety_filter]") {
+  LIO::Config cfg = default_config();
+  cfg.imu_integration_max_gap = 0.25;
+  cfg.min_imu_dt = 1e-4;
+  cfg.max_imu_dt = 0.1;
+
+  LIO lio(cfg);
+  lio.lidar_state.time = ns_from_seconds(1.0);
+  lio.lidar_state.velocity = {2.0, 0.0, 0.0};
+
+  // 0.5 s gap (> 0.25 s) at 100 Hz (dt = 0.01 s) with huge bogus linear accel (5 m/s^2) and pure yaw rate (0.4 rad/s).
+  constexpr int N = 50;
+  constexpr double dt = 0.01;
+  const double yaw_rate = 0.4;
+  for (int i = 0; i < N; ++i) {
+    ImuControl m;
+    m.time = ns_from_seconds(1.0 + dt * (i + 1));
+    m.acceleration = {5.0, 0.0, GRAVITY_MAG};
+    m.angular_velocity = {0.0, 0.0, yaw_rate};
+    lio.add_imu_measurement(m);
+  }
+
+  // After 0.25s, imu_state should have stopped integrating the 5.0 m/s^2 accel into velocity/position
+  // and used constant-velocity position instead, while yaw orientation continues integrating to 0.4 * 0.5 = 0.2 rad.
+  const Sophus::SO3d expected_rot = Sophus::SO3d::exp(Eigen::Vector3d(0.0, 0.0, yaw_rate * 0.5));
+  REQUIRE(approx_equal(lio.imu_state.pose.so3(), expected_rot, 1e-6));
+  // With pure accel integration over 0.5 s, v_x would be 2.0 + 5.0*0.5 = 4.5 m/s.
+  // With the 0.25s cap, v_x stops growing at ~2.0 + 5.0*0.25 = 3.25 m/s.
+  REQUIRE(lio.imu_state.velocity.x() < 3.4);
+
+  // Also test integrate_dense directly with constant_velocity_position = true across a 0.5 s scan gap.
+  cio_lio::core::ImuSampleBuffer buf;
+  for (int i = 0; i < N; ++i) {
+    ImuControl m;
+    m.time = ns_from_seconds(1.0 + dt * (i + 1));
+    m.acceleration = {5.0, 0.0, GRAVITY_MAG};
+    m.angular_velocity = {0.0, 0.0, yaw_rate};
+    buf.push_back(m);
+  }
+  cio_lio::core::DenseTrajectoryBuffer dense;
+  Eigen::Vector3d end_vel = Eigen::Vector3d::Zero();
+  cio_lio::core::integrate_dense(buf, Sophus::SE3d{}, Eigen::Vector3d(2.0, 0.0, 0.0), ns_from_seconds(1.0),
+                                 ns_from_seconds(1.5), lio.imu_bias, cio_lio::core::gravity(), dense, &end_vel,
+                                 /*constant_velocity_position=*/true, 1e-4, 0.1);
+  // Final orientation must match gyro integration (0.2 rad yaw).
+  REQUIRE(approx_equal(dense.poses().back().so3(), expected_rot, 1e-6));
+  // Constant speed 2.0 m/s over 0.5 s along turning heading -> arc length <= 1.0 m (whereas accel 5 m/s^2 would give ~1.625 m).
+  REQUIRE(dense.poses().back().translation().norm() <= 1.0 + 1e-6);
+  REQUIRE(approx_equal(end_vel, Eigen::Vector3d(2.0, 0.0, 0.0), 1e-9));
+}
+
+TEST_CASE("IMU hardening: drops NaN, out-of-order, too-close, and spike samples", "[imu_integration][hardening]") {
+  LIO::Config cfg = default_config();
+  cfg.min_imu_dt = 1e-3;
+  cfg.max_imu_accel = 50.0;
+  cfg.max_imu_gyro = 20.0;
+
+  LIO lio(cfg);
+  lio.lidar_state.time = ns_from_seconds(1.0);
+
+  // Valid sample at 1.01
+  ImuControl valid;
+  valid.time = ns_from_seconds(1.01);
+  valid.acceleration = {0.0, 0.0, GRAVITY_MAG};
+  lio.add_imu_measurement(valid);
+  REQUIRE(lio.interval_stats.imu_count == 1);
+
+  // NaN sample -> dropped
+  ImuControl nan_imu = valid;
+  nan_imu.time = ns_from_seconds(1.02);
+  nan_imu.acceleration.x() = std::numeric_limits<double>::quiet_NaN();
+  lio.add_imu_measurement(nan_imu);
+  REQUIRE(lio.interval_stats.imu_count == 1);
+
+  // Spike accel -> dropped
+  ImuControl spike_imu = valid;
+  spike_imu.time = ns_from_seconds(1.02);
+  spike_imu.acceleration.x() = 200.0;
+  lio.add_imu_measurement(spike_imu);
+  REQUIRE(lio.interval_stats.imu_count == 1);
+
+  // Out-of-order sample -> dropped
+  ImuControl past_imu = valid;
+  past_imu.time = ns_from_seconds(1.005);
+  lio.add_imu_measurement(past_imu);
+  REQUIRE(lio.interval_stats.imu_count == 1);
+
+  // Too-close sample (0.0001 s < min_imu_dt=0.001 s) -> dropped
+  ImuControl close_imu = valid;
+  close_imu.time = ns_from_seconds(1.0101);
+  lio.add_imu_measurement(close_imu);
+  REQUIRE(lio.interval_stats.imu_count == 1);
 }

@@ -43,8 +43,10 @@
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 
 namespace cio_lio::ros::utils {
-std::vector<Eigen::Vector3d> point_cloud2_to_eigen(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg);
+std::vector<Eigen::Vector3d> point_cloud2_to_eigen(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg,
+                                                   double min_range = 0.0);
 
 std::tuple<std::vector<Eigen::Vector3d>, std::vector<double>>
-point_cloud2_to_eigen_with_timestamps(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg);
+point_cloud2_to_eigen_with_timestamps(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg,
+                                      double min_range = 0.0);
 }; // namespace cio_lio::ros::utils

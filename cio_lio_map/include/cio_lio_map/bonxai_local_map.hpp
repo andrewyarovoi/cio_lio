@@ -14,7 +14,6 @@
 
 #include "bonxai/grid_coord.hpp"
 #include "cio_lio_map/util.hpp"
-#include <Eigen/src/Core/Matrix.h>
 #include <bonxai/bonxai.hpp>
 #include <Eigen/Core>
 #include <Eigen/Eigenvalues>
@@ -109,6 +108,14 @@ namespace cio_lio::map
                                        const CellType** cell = nullptr,
                                        CellSelection selection = CellSelection::ACTIVE) const;
 
+            /** Fast overload taking precomputed rotation matrix and translation vector (avoids per-point
+             *  pose.rotationMatrix() conversions on the ICP hot path). */
+            bool get_closest_neighbor(ConstAccessor& accessor, const Eigen::Vector3d& point_local,
+                                       const Eigen::Matrix3d& rotation, const Eigen::Vector3d& translation,
+                                       LinearSystem& ls, double& closest_distance,
+                                       const CellType** cell = nullptr,
+                                       CellSelection selection = CellSelection::ACTIVE) const;
+
             /** The cell the ICP associates with a world-frame point: the active cell of its voxel (with
              *  CellSelection::ACTIVE_OR_YOUNG also a young one, Task 97), nullptr if none. closest_distance is the
              *  distance from that cell's mean (max double if none). get_closest_neighbor() is this plus the cell's
@@ -146,5 +153,13 @@ namespace cio_lio::map
             std::unique_ptr<Bonxai::VoxelGrid<CellType>> voxelgrid_;
             unsigned int updates_since_last_release_ = 0;
             static constexpr unsigned int kReleaseMemoryEveryNUpdates = 50;
+
+            // Reusable scratch buffers for update() / addPointsGrouped() / remove_points_far_from_location()
+            // so steady-state scans avoid repeated heap allocations.
+            std::vector<Eigen::Vector3d> m_transformed_points;
+            std::vector<Eigen::Vector3i> m_coords;
+            std::vector<Eigen::Vector3d> m_sorted_points;
+            std::vector<CellType*> m_cells;
+            std::vector<Bonxai::CoordT> m_far_cells;
     };
 }

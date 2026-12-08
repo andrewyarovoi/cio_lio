@@ -141,7 +141,7 @@ if(CIO_LIO_CORE_BUILD_AMENT_PACKAGE)
   # a real system install -- a raw FetchContent/sibling-subdirectory build-tree target
   # cannot be included in install(EXPORT). Mirrors the equivalent gate in
   # cio_lio_map/CMakeLists.txt.
-  if(NOT CIO_LIO_CORE_FETCH_CONTENT_DEPS AND CIO_LIO_CORE_MAP_IS_IMPORTED
+  if(NOT CIO_LIO_CORE_USED_FETCH_CONTENT AND CIO_LIO_CORE_MAP_IS_IMPORTED
      AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.23")
     install(
       TARGETS cio_lio_core

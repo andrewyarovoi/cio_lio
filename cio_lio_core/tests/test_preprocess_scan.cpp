@@ -40,6 +40,7 @@
 #include <algorithm>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <limits>
 
 using cio_lio::core::clip_scan;
 using cio_lio::core::effective_scan_voxel_size;
@@ -124,4 +125,24 @@ TEST_CASE("effective_scan_voxel_size: the ICP resolution is preprocess_voxel_siz
   cfg.icp_voxel_multiplier = 4;
 
   REQUIRE(effective_scan_voxel_size(cfg) == Catch::Approx(1.0));
+}
+
+TEST_CASE("clip_scan: rejects NaN and Inf points in both overloads", "[preprocess_scan]") {
+  LIO::Config cfg = default_config();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+
+  Vector3dVector frame = {
+      {nan, 1.0, 1.0}, {1.0, inf, 1.0}, {1.0, 1.0, -inf}, {2.0, 0.0, 0.0}, {0.1, 0.0, 0.0},
+  };
+  TimestampVector timestamps = {Nsec(1), Nsec(2), Nsec(3), Nsec(4), Nsec(5)};
+
+  const auto clipped = clip_scan(frame, cfg);
+  REQUIRE(clipped.size() == 1);
+  REQUIRE(clipped[0].x() == Catch::Approx(2.0));
+
+  const auto [clipped_ts_pts, clipped_ts] = clip_scan(frame, timestamps, cfg);
+  REQUIRE(clipped_ts_pts.size() == 1);
+  REQUIRE(clipped_ts.size() == 1);
+  REQUIRE(clipped_ts[0] == Nsec(4));
 }

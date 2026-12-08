@@ -26,7 +26,8 @@
 // SOFTWARE.
 
 #include "cio_lio_ros/utils/point_cloud_write.hpp"
-#include <regex>
+#include <cstdint>
+#include <cstring>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/msg/point_field.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
@@ -37,7 +38,12 @@ using PointField = sensor_msgs::msg::PointField;
 using Header = std_msgs::msg::Header;
 using StampType = builtin_interfaces::msg::Time;
 
-std::string FixFrameId(const std::string& frame_id) { return std::regex_replace(frame_id, std::regex("^/"), ""); }
+std::string FixFrameId(const std::string& frame_id) {
+  if (!frame_id.empty() && frame_id.front() == '/') {
+    return frame_id.substr(1);
+  }
+  return frame_id;
+}
 
 PointCloud2::UniquePtr create_point_cloud2_msg(const size_t n_points, const Header& header, bool timestamp = false) {
   PointCloud2::UniquePtr cloud_msg = std::make_unique<PointCloud2>();
@@ -65,14 +71,12 @@ PointCloud2::UniquePtr create_point_cloud2_msg(const size_t n_points, const Head
 }
 
 void fill_point_cloud2_xyz(const std::vector<Eigen::Vector3d>& points, PointCloud2& msg) {
-  sensor_msgs::PointCloud2Iterator<float> msg_x(msg, "x");
-  sensor_msgs::PointCloud2Iterator<float> msg_y(msg, "y");
-  sensor_msgs::PointCloud2Iterator<float> msg_z(msg, "z");
-  for (size_t i = 0; i < points.size(); i++, ++msg_x, ++msg_y, ++msg_z) {
+  uint8_t* ptr = msg.data.data();
+  const size_t step = msg.point_step;
+  for (size_t i = 0; i < points.size(); ++i, ptr += step) {
     const Eigen::Vector3d& point = points[i];
-    *msg_x = static_cast<float>(point.x());
-    *msg_y = static_cast<float>(point.y());
-    *msg_z = static_cast<float>(point.z());
+    const float xyz[3] = {static_cast<float>(point.x()), static_cast<float>(point.y()), static_cast<float>(point.z())};
+    std::memcpy(ptr, xyz, sizeof(xyz));
   }
 }
 

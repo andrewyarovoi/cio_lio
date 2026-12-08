@@ -1012,3 +1012,45 @@ TEST_CASE("Task 95: a stop request ends the wait of preprocess() with Preprocess
   lio.align_and_update(pre2);
   REQUIRE_THAT(to_seconds(lio.lidar_state.time), WithinAbs(SECOND_SCAN_END, 1e-9));
 }
+
+TEST_CASE("LiDAR hardening: out-of-order and artificially close scans are rejected cleanly", "[register_scan][hardening]") {
+  LIO::Config cfg = unitTestConfig();
+  cfg.min_lidar_dt = 0.02;
+  LIO lio(cfg);
+  const auto cloud = make_hollow_cube();
+
+  lio.register_scan(cloud, linspace_timestamps(cloud.size(), 0.0, 0.1));
+  REQUIRE(lio.poses_with_timestamps.size() == 1);
+
+  // Duplicate / out-of-order timestamp
+  REQUIRE_THROWS_AS(lio.register_scan(cloud, instant_timestamps(cloud.size(), 0.05)), std::invalid_argument);
+  REQUIRE_THROWS_AS(lio.register_scan(cloud, instant_timestamps(cloud.size(), 0.1)), std::invalid_argument);
+
+  // Artificially close timestamp (0.001 s < min_lidar_dt=0.02 s)
+  REQUIRE_THROWS_AS(lio.register_scan(cloud, instant_timestamps(cloud.size(), 0.101)), std::invalid_argument);
+  REQUIRE(lio.poses_with_timestamps.size() == 1);
+
+  // Valid scan after >= 0.02 s succeeds
+  lio.register_scan(cloud, instant_timestamps(cloud.size(), 0.2));
+  REQUIRE(lio.poses_with_timestamps.size() == 2);
+}
+
+TEST_CASE("LIO::reset restores clean initial state", "[register_scan][reset]") {
+  LIO lio(unitTestConfig());
+  const auto cloud = make_hollow_cube();
+  lio.register_scan(cloud, linspace_timestamps(cloud.size(), 0.0, 0.1));
+  REQUIRE_FALSE(lio.map.empty());
+  REQUIRE(lio.poses_with_timestamps.size() == 1);
+
+  lio.reset();
+  REQUIRE(lio.map.empty());
+  REQUIRE(lio.poses_with_timestamps.empty());
+  REQUIRE(lio.lidar_state.time == Nsec{0});
+  REQUIRE(lio.imu_state.time == Nsec{0});
+
+  // Can register again from a fresh timestamp sequence (even starting earlier than before reset)
+  lio.register_scan(cloud, linspace_timestamps(cloud.size(), 0.0, 0.05));
+  REQUIRE_FALSE(lio.map.empty());
+  REQUIRE(lio.poses_with_timestamps.size() == 1);
+  REQUIRE_THAT(to_seconds(lio.lidar_state.time), WithinAbs(0.05, 1e-9));
+}

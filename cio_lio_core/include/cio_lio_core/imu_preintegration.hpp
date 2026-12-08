@@ -146,6 +146,9 @@ private:
 void integrate_dense(const ImuSampleBuffer& samples, const Sophus::SE3d& state_i_pose,
                      const Eigen::Vector3d& state_i_velocity, const Nsec& state_i_time, const Nsec& target_time,
                      const ImuBias& bias, const Eigen::Vector3d& gravity_vec, DenseTrajectoryBuffer& out,
-                     Eigen::Vector3d* end_velocity = nullptr);
+                     Eigen::Vector3d* end_velocity = nullptr,
+                     bool constant_velocity_position = false,
+                     double min_imu_dt = 0.0,
+                     double max_imu_dt = 0.0);
 
 } // namespace cio_lio::core

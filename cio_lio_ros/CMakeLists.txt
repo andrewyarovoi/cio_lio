@@ -89,8 +89,19 @@ else()
   endif()
 endif()
 
+if(NOT TARGET Eigen3::Eigen)
+  find_package(Eigen3 3.4 REQUIRED CONFIG)
+endif()
+if(NOT TARGET Sophus::Sophus)
+  find_package(Sophus REQUIRED CONFIG)
+endif()
+if(NOT TARGET TBB::tbb)
+  find_package(TBB REQUIRED CONFIG)
+endif()
+
 find_package(rclcpp REQUIRED CONFIG)
 find_package(std_msgs REQUIRED CONFIG)
+find_package(std_srvs REQUIRED CONFIG)
 find_package(tf2 REQUIRED CONFIG)
 find_package(tf2_ros REQUIRED CONFIG)
 find_package(sensor_msgs REQUIRED CONFIG)
@@ -162,6 +173,7 @@ target_link_libraries(
          ${nav_msgs_TARGETS}
          ${sensor_msgs_TARGETS}
          ${std_msgs_TARGETS}
+         ${std_srvs_TARGETS}
          ${visualization_msgs_TARGETS}
          ${cio_lio_msgs_TARGETS}
          rclcpp::rclcpp
@@ -223,7 +235,7 @@ rclcpp_components_register_node(
   EXECUTABLE
   online_imu_rate_node)
 
-if(NOT CIO_LIO_ROS_FETCH_CONTENT_DEPS AND CIO_LIO_ROS_CORE_IS_IMPORTED
+if(NOT CIO_LIO_ROS_USED_FETCH_CONTENT AND CIO_LIO_ROS_CORE_IS_IMPORTED
    AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.23")
   install(
     TARGETS cio_lio_ros cio_lio_ros_utils
@@ -235,6 +247,7 @@ if(NOT CIO_LIO_ROS_FETCH_CONTENT_DEPS AND CIO_LIO_ROS_CORE_IS_IMPORTED
     cio_lio_core
     rclcpp
     std_msgs
+    std_srvs
     tf2
     tf2_ros
     sensor_msgs

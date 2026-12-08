@@ -11,7 +11,7 @@
 # --- inputs (required) ---
 imu_topic: /imu/data          # sensor_msgs/Imu
 lidar_topic: /points          # sensor_msgs/PointCloud2, with per-point timestamps for the deskew
-base_frame: base_link         # frame whose motion is estimated
+base_frame: os_sensor         # frame whose motion is estimated (defaults to os_sensor)
 
 # --- frames and extrinsics ---
 # Either the sensor frames, with the extrinsics read from TF (sensor frame -> base_frame); without them cio_lio takes
@@ -22,7 +22,11 @@ base_frame: base_link         # frame whose motion is estimated
 # extrinsic_imu2base_quat_xyzw_xyz: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
 # extrinsic_lidar2base_quat_xyzw_xyz: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
 odom_frame: odom              # fixed frame of the odometry; the TF odom_frame -> base_frame is published
-# invert_odom_tf: false       # publish base_frame -> odom_frame instead (when base_frame already has a parent)
+# publish_in_body_frame: false # publish odometry/TF/deskewed cloud in body_frame instead of base_frame
+# body_frame: body
+# extrinsic_base2body_quat_xyzw_xyz: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+# publish_odom_tf: true       # broadcast TF between odom_frame and child frame
+# invert_odom_tf: false       # publish child_frame -> odom_frame instead (when child_frame already has a parent)
 
 # --- LiDAR ---
 deskew: true                  # false if the clouds have no per-point timestamps (each point takes the message time)
@@ -47,9 +51,11 @@ max_range: 100.0              # [m] farther returns are dropped; also the radius
 initialization_phase: true
 max_num_threads: 2            # ICP threads; 0 = all cores
 
-# --- outputs ---
-publish_local_map: false      # cio_lio/local_map and cio_lio/markers (covariance map for cio_lio_rviz)
-publish_deskewed_scan: false  # cio_lio/frame
+# --- outputs (all optional topics are off by default to save processing) ---
+publish_local_map: false          # cio_lio/local_map
+publish_map_markers: false        # cio_lio/markers (covariance map for cio_lio_rviz)
+publish_deskewed_scan: false      # cio_lio/frame (deskewed scan in body/base frame)
+publish_lidar_acceleration: false # cio_lio/lidar_acceleration
 # Output topics: fixed names cio_lio/odom, cio_lio/local_map, cio_lio/frame, cio_lio/markers, cio_lio/odom_at_imu_rate;
 # rename them here (default name: new name), or put the node in a namespace with namespace:=<ns>.
 # remappings:

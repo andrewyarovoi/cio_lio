@@ -36,9 +36,9 @@
 // SOFTWARE.
 
 #pragma once
+#include "cio_lio_ros/base_node.hpp"
 #include "cio_lio_ros/utils/truth_init.hpp"
 #include <geometry_msgs/msg/pose_stamped.hpp>
-#include "cio_lio_ros/base_node.hpp"
 // stl
 #include <atomic>
 #include <condition_variable>
@@ -71,9 +71,11 @@ public:
   std::condition_variable sync_condition_variable;
   std::atomic<bool> atomic_can_process = false;
   std::atomic<bool> preprocess_busy{false};
+  std::atomic<bool> m_workers_running{true};
   std::queue<core::ImuControl> imu_buffer;
   std::queue<LidarFrame> lidar_buffer;
   size_t max_lidar_buffer_size = 50;
+  size_t max_imu_buffer_size = 5000;
 
   // Bounded (depth 1) handoff from preprocess_thread to odometry_thread: a blocking-backpressure
   // double-buffer, not a drop-on-full buffer like lidar_buffer above -- every preprocessed frame must
@@ -91,16 +93,16 @@ public:
   enum Phase : int {
     PHASE_IDLE = 0,
     PRE_WAIT_DATA = 1,
-    PRE_ADD_IMU = 2,      // holds buffer_mutex, takes LIO's state mutex per sample
-    PRE_PREPROCESS = 3,   // LIO::preprocess (takes LIO's state mutex for its snapshot)
-    PRE_WAIT_QUEUE = 4,   // waiting for odometry_queue space
+    PRE_ADD_IMU = 2,    // holds buffer_mutex, takes LIO's state mutex per sample
+    PRE_PREPROCESS = 3, // LIO::preprocess (takes LIO's state mutex for its snapshot)
+    PRE_WAIT_QUEUE = 4, // waiting for odometry_queue space
     ODO_WAIT_FRAME = 10,
-    ODO_ALIGN = 11,       // LIO::align_and_update
+    ODO_ALIGN = 11, // LIO::align_and_update
     ODO_PUBLISH = 12,
-    CB_IMU_LOCK = 20,     // imu_callback waiting for buffer_mutex
+    CB_IMU_LOCK = 20, // imu_callback waiting for buffer_mutex
     CB_LIDAR_PARSE = 21,
-    CB_TRUTH_INIT = 22,   // truthInitAt / LIO::setInitialState
-    CB_LIDAR_LOCK = 23,   // lidar_callback waiting for buffer_mutex
+    CB_TRUTH_INIT = 22, // truthInitAt / LIO::setInitialState
+    CB_LIDAR_LOCK = 23, // lidar_callback waiting for buffer_mutex
     CB_DONE = 24
   };
   std::atomic<int> m_preprocess_phase{PHASE_IDLE};
@@ -126,8 +128,11 @@ public:
   std::vector<core::ImuControl> startup_imu;
   void preprocess_loop(const std::stop_token& stop);
   void odometry_loop();
+  void start_workers();
+  void stop_workers();
+  bool reset_odometry(std::string& message) override;
 
-  ~ThreadedNode();
+  ~ThreadedNode() override;
   ThreadedNode(const ThreadedNode&) = delete;
   ThreadedNode(ThreadedNode&&) = delete;
   ThreadedNode& operator=(const ThreadedNode&) = delete;

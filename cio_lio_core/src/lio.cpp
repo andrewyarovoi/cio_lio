@@ -57,6 +57,7 @@
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <numbers>
 #include <numeric>
 #include <optional>
 #include <sstream>
@@ -153,6 +154,8 @@ CountedLinearSystem build_icp_linear_system(const Sophus::SE3d& current_pose,
   };
 
   // The only parallel part
+  const Eigen::Matrix3d rotation = current_pose.rotationMatrix();
+  const Eigen::Vector3d translation = current_pose.translation();
   using points_iterator = std::vector<Eigen::Vector3d>::const_iterator;
   const auto& [H_icp, b_icp, chi_icp, num_correspondences] = tbb::parallel_reduce(
       // Range
@@ -165,33 +168,28 @@ CountedLinearSystem build_icp_linear_system(const Sophus::SE3d& current_pose,
         // point -- lets Bonxai's ConstAccessor node-cache actually do its job across spatially-coherent
         // consecutive queries instead of starting cold on every single point.
         auto accessor = voxel_map.create_const_accessor();
-        return std::transform_reduce(r.begin(), r.end(), std::move(J), linear_system_reduce, [&](const auto& point) {
-          // Compute data association and linear system
+        auto& [acc_H, acc_b, acc_chi, acc_n] = J;
+        for (auto it = r.begin(); it != r.end(); ++it) {
+          const auto& point = *it;
           LinearSystem ls;
           double closest_distance = 0.0;
-          // Follow-up investigation (2026-08-23, user-requested): `point` is already the LOCAL-frame
-          // point -- pass it (and current_pose separately) instead of pre-transforming it to world
-          // frame here, so CovarianceInformedCell::get_contribution() can build a RIGHT (body-frame)
-          // perturbation Jacobian. get_closest_neighbor() still does the spatial lookup in world frame
-          // internally (computing pose * point_local itself). See that method's doc comment.
           const CellType* cell = nullptr;
-          const bool found = voxel_map.get_closest_neighbor(accessor, point, current_pose, ls, closest_distance,
-                                                            cells ? &cell : nullptr, selection);
+          const bool found = voxel_map.get_closest_neighbor(accessor, point, rotation, translation, ls,
+                                                            closest_distance, cells ? &cell : nullptr, selection);
+          const bool valid = found && closest_distance < max_correspondence_distance;
           if (cells != nullptr) {
             // Written by index: no two ranges touch the same entry.
-            (*cells)[static_cast<std::size_t>(&point - frame.data())] =
-                found && closest_distance < max_correspondence_distance ? cell : nullptr;
+            (*cells)[static_cast<std::size_t>(&point - frame.data())] = valid ? cell : nullptr;
           }
-          if(found)
-          {
-            if (closest_distance < max_correspondence_distance) {
-              const auto& [H, b, chi] = ls;
-              return ReducedSystem(H, b, chi, 1);
-            }
+          if (valid) {
+            const auto& [H, b, chi] = ls;
+            acc_H += H;
+            acc_b += b;
+            acc_chi += chi;
+            ++acc_n;
           }
-          // TODO (meher): additional 0 add flops, which may hurt single threaded perf slightly
-          return ReducedSystem(Eigen::Matrix6d::Zero(), Eigen::Vector6d::Zero(), 0.0, 0);
-        });
+        }
+        return J;
       },
       // 2nd Lambda: Parallel reduction of the private Jacobians
       linear_system_reduce);
@@ -449,17 +447,43 @@ namespace cio_lio::core {
     }
 
     template <cio_lio::map::VoxelCellType CellType>
-    void BasicLIO<CellType>::add_imu_measurement(const ImuControl& base_imu) {
-    // Task 34: guards lidar_state (read)/imu_state/interval_stats (read+write) -- also touched by
-    // align_and_update()'s commit, possibly concurrently on another thread. This function is already cheap
-    // (no point-cloud work), so the lock covers its whole body.
-    std::lock_guard<std::mutex> lock(_state_mutex);
+    void BasicLIO<CellType>::reset() {
+    {
+        std::lock_guard<std::mutex> lock(_state_mutex);
+        map.clear();
+        lidar_state = State{};
+        imu_state = State{};
+        imu_bias = ImuBias{};
+        interval_stats.reset();
+        poses_with_timestamps.clear();
+        last_pose_cov = PoseCovarianceTerms{};
+        map_pose_override.reset();
+        last_scan_mapped = false;
+        m_drift_short = PoseCovWindow(config.pose_cov ? config.pose_cov_window_short : 0, drift_rates(config));
+        m_drift_long = PoseCovWindow(config.pose_cov ? config.pose_cov_window_long : 0, drift_rates(config));
+        m_icp_cells.clear();
+        m_last_map_pose.reset();
+        imu_sample_buffer.reset();
+        dense_traj_buffer.reset();
+        _initialized = false;
+        _last_real_imu_time = Nsec{0};
+        _last_real_base_imu_ang_vel.setZero();
+        m_frame_in_flight = false;
+        m_warned_skip_till_first_lidar = false;
+        m_warned_imu_too_close = false;
+#ifdef CIO_LIO_ENABLE_DEBUG_TOPICS
+        last_debug_info.reset();
+#endif
+    }
+    m_commit_condition.notify_all();
+    }
 
+    template <cio_lio::map::VoxelCellType CellType>
+    void BasicLIO<CellType>::add_imu_measurement_locked(const ImuControl& base_imu) {
     if (lidar_state.time < EPSILON_TIME) {
-        static bool warning_skip_till_first_lidar = false;
-        if (!warning_skip_till_first_lidar) {
+        if (!m_warned_skip_till_first_lidar) {
         std::cerr << "[WARNING - ONCE] Skipping IMU, waiting for first LiDAR message.\n";
-        warning_skip_till_first_lidar = true;
+        m_warned_skip_till_first_lidar = true;
         }
         _last_real_imu_time = base_imu.time;
         _last_real_base_imu_ang_vel = base_imu.angular_velocity;
@@ -472,10 +496,14 @@ namespace cio_lio::core {
 
     const double dt = to_seconds(base_imu.time - imu_state.time);
 
-    if (dt < 0.0) {
-        // messages are out of sync. thats a problem, since we integrate gyro from last lidar time onwards
-        std::cerr << "[WARNING] Received IMU message from the past. Can result in errors.\n";
-        // maybe skip this imu reading?
+    if (dt <= 0.0) {
+        // Out-of-order or duplicate IMU timestamp: skip instead of corrupting integration.
+        std::cerr << "[WARNING] Received out-of-order or duplicate IMU message (dt=" << dt << "s). Skipping.\n";
+        return;
+    }
+
+    if (config.min_imu_dt > 0.0 && dt < config.min_imu_dt) {
+        return;
     }
 
     const Eigen::Vector3d unbiased_ang_vel = base_imu.angular_velocity - imu_bias.gyroscope;
@@ -484,14 +512,31 @@ namespace cio_lio::core {
     const Eigen::Vector3d local_gravity = imu_state.pose.so3().inverse() * gravity();
     const Eigen::Vector3d compensated_accel = unbiased_accel + local_gravity;
 
-    // imu state update
-    Eigen::Vector6d tau;
-    tau.head<3>() = imu_state.velocity * dt + compensated_accel * square(dt) / 2;
-    tau.tail<3>() = unbiased_ang_vel * dt;
-    imu_state.pose = imu_state.pose * Sophus::SE3d::exp(tau);
-    imu_state.velocity += compensated_accel * dt;
-    imu_state.angular_velocity = unbiased_ang_vel;
-    imu_state.time = base_imu.time;
+    const double since_lidar = to_seconds(base_imu.time - lidar_state.time);
+    const bool imu_gap_too_large = (config.max_imu_dt > 0.0 && dt > config.max_imu_dt);
+    const bool lidar_gap_too_large =
+        (config.imu_integration_max_gap > 0.0 && since_lidar > config.imu_integration_max_gap);
+
+    if (lidar_gap_too_large || imu_gap_too_large) {
+        // Safety filter: transition position to constant-velocity model; orientation still comes
+        // from IMU gyroscopes unless this single IMU step itself exceeded max_imu_dt.
+        const Sophus::SO3d prev_R = imu_state.pose.so3();
+        imu_state.pose.translation() += prev_R * imu_state.velocity * dt;
+        if (!imu_gap_too_large) {
+            imu_state.pose.so3() = prev_R * Sophus::SO3d::exp(unbiased_ang_vel * dt);
+            imu_state.angular_velocity = unbiased_ang_vel;
+        }
+        imu_state.time = base_imu.time;
+    } else {
+        // Normal IMU state update
+        Eigen::Vector6d tau;
+        tau.head<3>() = imu_state.velocity * dt + compensated_accel * square(dt) / 2;
+        tau.tail<3>() = unbiased_ang_vel * dt;
+        imu_state.pose = imu_state.pose * Sophus::SE3d::exp(tau);
+        imu_state.velocity += compensated_accel * dt;
+        imu_state.angular_velocity = unbiased_ang_vel;
+        imu_state.time = base_imu.time;
+    }
 
     interval_stats.update(unbiased_ang_vel, unbiased_accel, compensated_accel);
 
@@ -505,35 +550,81 @@ namespace cio_lio::core {
     }
 
     template <cio_lio::map::VoxelCellType CellType>
+    void BasicLIO<CellType>::add_imu_measurement(const ImuControl& base_imu) {
+    if (!base_imu.acceleration.allFinite() || !base_imu.angular_velocity.allFinite()) {
+        std::cerr << "[WARNING] Dropping IMU sample with non-finite values.\n";
+        return;
+    }
+    if (config.max_imu_accel > 0.0 && base_imu.acceleration.norm() > config.max_imu_accel) {
+        std::cerr << "[WARNING] Dropping IMU sample with excessive acceleration norm: "
+                  << base_imu.acceleration.norm() << " m/s^2.\n";
+        return;
+    }
+    if (config.max_imu_gyro > 0.0 && base_imu.angular_velocity.norm() > config.max_imu_gyro) {
+        std::cerr << "[WARNING] Dropping IMU sample with excessive angular velocity norm: "
+                  << base_imu.angular_velocity.norm() << " rad/s.\n";
+        return;
+    }
+    // Task 34: guards lidar_state (read)/imu_state/interval_stats (read+write) -- also touched by
+    // align_and_update()'s commit, possibly concurrently on another thread.
+    std::lock_guard<std::mutex> lock(_state_mutex);
+    add_imu_measurement_locked(base_imu);
+    }
+
+    template <cio_lio::map::VoxelCellType CellType>
     void BasicLIO<CellType>::add_imu_measurement(const Sophus::SE3d& extrinsic_imu2base, const ImuControl& raw_imu) {
-    if (extrinsic_imu2base.log().norm() < EPSILON) {
-        add_imu_measurement(raw_imu);
+    if (!raw_imu.acceleration.allFinite() || !raw_imu.angular_velocity.allFinite()) {
+        std::cerr << "[WARNING] Dropping IMU sample with non-finite values.\n";
+        return;
+    }
+    if (config.max_imu_accel > 0.0 && raw_imu.acceleration.norm() > config.max_imu_accel) {
+        std::cerr << "[WARNING] Dropping IMU sample with excessive acceleration norm: "
+                  << raw_imu.acceleration.norm() << " m/s^2.\n";
+        return;
+    }
+    if (config.max_imu_gyro > 0.0 && raw_imu.angular_velocity.norm() > config.max_imu_gyro) {
+        std::cerr << "[WARNING] Dropping IMU sample with excessive angular velocity norm: "
+                  << raw_imu.angular_velocity.norm() << " rad/s.\n";
         return;
     }
 
+    std::lock_guard<std::mutex> lock(_state_mutex);
+    if (extrinsic_imu2base.log().norm() < EPSILON) {
+        add_imu_measurement_locked(raw_imu);
+        return;
+    }
+
+    const Sophus::SO3d& extrinsic_rotation = extrinsic_imu2base.so3();
     if (_last_real_imu_time < EPSILON_TIME) {
         // skip IMU message as we need a previous imu time for extrinsic compensation
         _last_real_imu_time = raw_imu.time;
+        _last_real_base_imu_ang_vel = extrinsic_rotation * raw_imu.angular_velocity;
+        return;
+    }
+
+    const Nsec dt = raw_imu.time - _last_real_imu_time;
+    if (dt <= Nsec{0}) {
+        std::cerr << "[WARNING] Received out-of-order or duplicate IMU message. Skipping.\n";
+        return;
+    }
+    if (config.min_imu_dt > 0.0 && to_seconds(dt) < config.min_imu_dt) {
         return;
     }
 
     // accounting for the transport-rate
     ImuControl base_imu = raw_imu;
-    const Sophus::SO3d& extrinsic_rotation = extrinsic_imu2base.so3();
     base_imu.angular_velocity = extrinsic_rotation * raw_imu.angular_velocity;
 
     const Eigen::Vector3d& lever_arm = -1 * extrinsic_imu2base.translation();
-    const Nsec dt = raw_imu.time - _last_real_imu_time;
 
     const Eigen::Vector3d angular_acceleration = std::invoke([&]() -> Eigen::Vector3d {
-        if (std::chrono::abs(dt) < std::chrono::microseconds(200)) {
+        if (dt < std::chrono::microseconds(200)) {
         // if dt is less than the equivalent of a 5000 Hz imu, assuming zero ang accel,
         // causes numerical issues otherwise
-        static bool warning_imu_too_close = false;
-        if (!warning_imu_too_close) {
+        if (!m_warned_imu_too_close) {
             std::cerr << "[WARNING - ONCE] Received IMU message with a very short delta to previous IMU message. Ignoring "
-                        "all such messages.\n";
-            warning_imu_too_close = true;
+                        "all such angular acceleration terms.\n";
+            m_warned_imu_too_close = true;
         }
         return Eigen::Vector3d::Zero();
         } else {
@@ -546,10 +637,27 @@ namespace cio_lio::core {
     base_imu.acceleration = extrinsic_rotation * raw_imu.acceleration + angular_acceleration.cross(lever_arm) +
                             base_imu.angular_velocity.cross(base_imu.angular_velocity.cross(lever_arm));
 
-    this->add_imu_measurement(base_imu);
+    add_imu_measurement_locked(base_imu);
     }
 
     // ============================ lidar ===============================
+
+    template <cio_lio::map::VoxelCellType CellType>
+    typename BasicLIO<CellType>::PreprocessedFrame BasicLIO<CellType>::preprocess(
+        const Sophus::SE3d& extrinsic_lidar2base,
+        const Vector3dVector& scan,
+        const TimestampVector& timestamps,
+        const std::stop_token& stop) {
+    if (extrinsic_lidar2base.log().norm() < EPSILON) {
+        return preprocess(scan, timestamps, stop);
+    }
+    Vector3dVector transformed_scan(scan.size());
+    const Eigen::Matrix3d rotation = extrinsic_lidar2base.rotationMatrix();
+    const Eigen::Vector3d translation = extrinsic_lidar2base.translation();
+    std::transform(scan.cbegin(), scan.cend(), transformed_scan.begin(),
+                   [&](const Eigen::Vector3d& p) { return rotation * p + translation; });
+    return preprocess(transformed_scan, timestamps, stop);
+    }
 
     template <cio_lio::map::VoxelCellType CellType>
     typename BasicLIO<CellType>::PreprocessedFrame BasicLIO<CellType>::preprocess(const Vector3dVector& scan, const TimestampVector& timestamps,
@@ -557,8 +665,12 @@ namespace cio_lio::core {
     if (timestamps.empty()) {
         throw std::invalid_argument("LIO::preprocess: timestamps must not be empty.");
     }
-    // TODO: redundant max compute as its available after process_timestamps
-    const Nsec current_lidar_time = *std::max_element(timestamps.cbegin(), timestamps.cend());
+    if (scan.size() != timestamps.size()) {
+        throw std::invalid_argument("LIO::preprocess: scan and timestamps size mismatch.");
+    }
+    const auto [min_ts_it, max_ts_it] = std::minmax_element(timestamps.cbegin(), timestamps.cend());
+    const Nsec min_lidar_time = *min_ts_it;
+    const Nsec current_lidar_time = *max_ts_it;
 
     Sophus::SE3d initial_guess;
     State scan_state;
@@ -591,11 +703,20 @@ namespace cio_lio::core {
             return bootstrap_pre;
         }
 
-        if (std::chrono::abs(current_lidar_time - lidar_state.time) > std::chrono::seconds(3)) {
-            const double diff_seconds = to_seconds(current_lidar_time - lidar_state.time);
-            // TODO: std::expected with tl::expected (because ros humble)
-            throw std::invalid_argument("Received LiDAR scan with " + std::to_string(diff_seconds) +
-                                        " seconds delta to previous scan.");
+        const double scan_dt = to_seconds(current_lidar_time - lidar_state.time);
+        if (scan_dt <= 0.0) {
+            throw std::invalid_argument("Received out-of-order or duplicate LiDAR scan (dt=" +
+                                        std::to_string(scan_dt) + "s).");
+        }
+        if (config.min_lidar_dt > 0.0 && scan_dt < config.min_lidar_dt) {
+            throw std::invalid_argument("Received LiDAR scan too close to previous scan (dt=" +
+                                        std::to_string(scan_dt) + "s < min_lidar_dt=" +
+                                        std::to_string(config.min_lidar_dt) + "s).");
+        }
+        if (scan_dt > config.max_lidar_gap) {
+            throw std::invalid_argument("Received LiDAR scan with " + std::to_string(scan_dt) +
+                                        " seconds delta to previous scan (max_lidar_gap=" +
+                                        std::to_string(config.max_lidar_gap) + "s).");
         }
 
         // Task 45: on-manifold IMU preintegration replaces the previous single
@@ -614,14 +735,21 @@ namespace cio_lio::core {
             if (imu_sample_buffer.empty()) {
                 std::cerr << "[WARNING] No Imu measurements in interval to integrate. Assuming zero motion.\n";
             }
+            const bool use_const_vel_pos =
+                (config.imu_integration_max_gap > 0.0 && scan_dt > config.imu_integration_max_gap);
+            if (use_const_vel_pos) {
+                std::cerr << "[WARNING] LiDAR scan gap " << scan_dt << "s exceeds imu_integration_max_gap="
+                          << config.imu_integration_max_gap
+                          << "s; using constant-velocity position model with IMU orientation.\n";
+            }
             Eigen::Vector3d imu_end_velocity;
             integrate_dense(imu_sample_buffer, lidar_state.pose, lidar_state.velocity, lidar_state.time,
-                            current_lidar_time, imu_bias, gravity(), dense_traj_buffer, &imu_end_velocity);
+                            current_lidar_time, imu_bias, gravity(), dense_traj_buffer, &imu_end_velocity,
+                            use_const_vel_pos, config.min_imu_dt, config.max_imu_dt);
             initial_guess = dense_traj_buffer.poses().back();
-            const double interval = to_seconds(current_lidar_time - lidar_state.time);
-            if (interval > 0.0) {
+            if (!use_const_vel_pos && scan_dt > 0.0) {
                 const Eigen::Vector3d imu_mean_velocity =
-                    (lidar_state.pose.inverse() * initial_guess).log().head<3>() / interval;
+                    (lidar_state.pose.inverse() * initial_guess).log().head<3>() / scan_dt;
                 // Task 83: same convention as the registered velocity in align_and_update(), applied to the IMU
                 // prediction, so that a prediction the ICP keeps unchanged ends at the IMU's own end velocity.
                 velocity_end_offset = imu_end_velocity - imu_mean_velocity;
@@ -632,8 +760,7 @@ namespace cio_lio::core {
         }
         scan_state = lidar_state;
         if (config.pose_cov) {
-            imu_statistics = scanImuStatistics(imu_sample_buffer.samples(),
-                                               *std::min_element(timestamps.cbegin(), timestamps.cend()),
+            imu_statistics = scanImuStatistics(imu_sample_buffer.samples(), min_lidar_time,
                                                current_lidar_time, imu_bias.accelerometer);
         }
 
@@ -847,30 +974,23 @@ namespace cio_lio::core {
         const double dt = to_seconds(pre.current_lidar_time - lidar_state.time);
         const Eigen::Vector3d previous_velocity = lidar_state.velocity;
         const Sophus::SE3d motion_from_prev = lidar_state.pose.inverse() * candidate_pose;
-        Eigen::Vector6d local_velocity;
-        Eigen::Vector3d local_linear_acceleration;
-        if(dt != 0.0){
+        Eigen::Vector6d local_velocity = Eigen::Vector6d::Zero();
+        Eigen::Vector3d local_linear_acceleration = Eigen::Vector3d::Zero();
+        const bool valid_velocity_dt = dt > EPSILON && (config.min_lidar_dt <= 0.0 || dt >= config.min_lidar_dt);
+        if (valid_velocity_dt) {
             local_velocity = motion_from_prev.log() / dt;
-            local_linear_acceleration =
-            (local_velocity.head<3>() - motion_from_prev.so3().inverse() * previous_velocity) / dt;
-        }
-        else{
-            local_velocity = Eigen::Vector6d::Zero();
-            local_linear_acceleration = Eigen::Vector3d::Zero();
-        }
-        if (dt != 0.0) {
             // Task 83: end-of-interval velocity, and the acceleration between two end-of-interval velocities.
             local_velocity.head<3>() += pre.velocity_end_offset;
+            if (config.velocity_filter_gain < 1.0 && pre.has_velocity_prediction) {
+                // Task 87: the registration carries K of the velocity, the IMU prediction 1 - K.
+                const double gain = std::clamp(config.velocity_filter_gain, 0.0, 1.0);
+                local_velocity.head<3>() =
+                    pre.velocity_prediction + gain * (local_velocity.head<3>() - pre.velocity_prediction);
+            }
             local_linear_acceleration =
                 (local_velocity.head<3>() - motion_from_prev.so3().inverse() * previous_velocity) / dt;
-        }
-        if (config.velocity_filter_gain < 1.0 && pre.has_velocity_prediction && dt != 0.0) {
-            // Task 87: the registration carries K of the velocity, the IMU prediction 1 - K.
-            const double gain = std::clamp(config.velocity_filter_gain, 0.0, 1.0);
-            local_velocity.head<3>() =
-                pre.velocity_prediction + gain * (local_velocity.head<3>() - pre.velocity_prediction);
-            local_linear_acceleration =
-                (local_velocity.head<3>() - motion_from_prev.so3().inverse() * previous_velocity) / dt;
+        } else {
+            local_velocity.head<3>() = motion_from_prev.so3().inverse() * previous_velocity;
         }
         lidar_state.pose = candidate_pose;
         lidar_state.velocity = local_velocity.head<3>();
@@ -945,7 +1065,7 @@ namespace cio_lio::core {
     const bool moved = config.map_update_min_translation > 0.0 &&
                        step.translation().norm() >= config.map_update_min_translation;
     const bool turned = config.map_update_min_rotation > 0.0 &&
-                        step.so3().log().norm() >= config.map_update_min_rotation * M_PI / 180.0;
+                        step.so3().log().norm() >= config.map_update_min_rotation * std::numbers::pi / 180.0;
     return moved || turned;
     }
 

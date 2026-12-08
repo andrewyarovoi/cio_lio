@@ -97,12 +97,16 @@ public:
   }
 
   void imu_callback(const sensor_msgs::msg::Imu::ConstSharedPtr& imu_msg) {
+    std::shared_lock<std::shared_mutex> pipeline_lock(m_pipeline_mutex);
     if (!ensure_frame_and_extrinsics(imu_frame, imu_msg->header.frame_id, "IMU")) {
       return;
     }
 
-    const core::ImuControl imu_data = imu_msg_to_imu_data(*imu_msg);
-    lio->add_imu_measurement(extrinsic_imu2base, imu_data);
+    const auto imu_data = validate_and_filter_imu(*imu_msg);
+    if (!imu_data.has_value()) {
+      return;
+    }
+    lio->add_imu_measurement(extrinsic_imu2base, *imu_data);
 
     if (!(lio->imu_state.time > core::Nsec{0})) {
       // Skip publishing before the first successful registration: until then,
@@ -117,12 +121,21 @@ public:
   }
 
   void lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& lidar_msg) {
+    std::shared_lock<std::shared_mutex> pipeline_lock(m_pipeline_mutex);
     if (!ensure_frame_and_extrinsics(lidar_frame, lidar_msg->header.frame_id, "LiDAR")) {
       return;
     }
 
     try {
       const auto [timestamps, scan] = process_lidar_msg(lidar_msg);
+      if (scan.size() < 10) {
+        RCLCPP_WARN_STREAM(node->get_logger(),
+                           "Dropping LiDAR frame with too few valid points (" << scan.size() << ").");
+        return;
+      }
+      if (!validate_lidar_timestamp(timestamps.max)) {
+        return;
+      }
       const core::Vector3dVector deskewed_frame = register_scan_locked(scan, timestamps.times);
       if (deskewed_frame.empty()) {
         // first frame is skipped and an empty frame is returned. nothing to publish.
@@ -130,7 +143,7 @@ public:
       }
       publish_lidar_outputs(deskewed_frame);
       publish_tf(lio->lidar_state);
-    } catch (const std::invalid_argument& ex) {
+    } catch (const std::exception& ex) {
       RCLCPP_ERROR_STREAM(node->get_logger(), "Encountered error, dropping frame. Error: " << ex.what());
     }
   }

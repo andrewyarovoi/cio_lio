@@ -34,6 +34,10 @@ inline cio_lio::core::LIO::Config unitTestConfig() {
   config.map_update_min_rotation = 0.0;
   config.pose_cov_drift_trans = 0.0;
   config.pose_cov_drift_pitch = 0.0;
+  config.imu_integration_max_gap = 0.0;
+  config.min_lidar_dt = 0.0;
+  config.min_imu_dt = 0.0;
+  config.max_imu_dt = 0.0;
   return config;
 }
 

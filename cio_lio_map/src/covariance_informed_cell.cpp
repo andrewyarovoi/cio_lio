@@ -201,12 +201,20 @@ namespace cio_lio::map  {
     void CovarianceInformedCell::get_contribution(const Eigen::Vector3d& point_local, const Sophus::SE3d& pose,
                                                     LinearSystem& ls, const CellModelConfig& config) const
     {
+        const Eigen::Matrix3d rotation = pose.rotationMatrix();
+        const Eigen::Vector3d point_world = rotation * point_local + pose.translation();
+        get_contribution(point_local, point_world, rotation, ls, config);
+    }
+
+    void CovarianceInformedCell::get_contribution(const Eigen::Vector3d& point_local, const Eigen::Vector3d& point_world,
+                                                    const Eigen::Matrix3d& rotation, LinearSystem& ls,
+                                                    const CellModelConfig& config) const
+    {
         if (m_model == CellModel::INACTIVE && m_young_model == CellModel::INACTIVE) {
             ls = std::make_tuple(Matrix6d::Zero(), Vector6d::Zero(), 0.0);
             return;
         }
-        const Eigen::Matrix3d rotation = pose.rotationMatrix();
-        const Eigen::Vector3d residual = rotation * point_local + pose.translation() - m_mean;
+        const Eigen::Vector3d residual = point_world - m_mean;
         const Eigen::Vector3d information_residual = m_information_matrix * residual;
         double robust = 1.0;
         if (config.robust_scale > 0.0) {

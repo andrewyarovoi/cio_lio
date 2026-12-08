@@ -103,6 +103,9 @@ namespace cio_lio::core  {
         double max_pose_delta = 1.0;
         double convergence_criterion = 1e-4;  // Task 59
         bool pose_cov = true;                 // Tasks 65-74: never changes the trajectory
+        double imu_integration_max_gap = 0.25;
+        double min_lidar_dt = 0.02;
+        double max_lidar_gap = 3.0;
         // --- expert: cell model, map viewpoint gate, pose covariance model ---
         double residual_sigma = 0.01;
         double quad_n_cls = 0.03;
@@ -113,6 +116,10 @@ namespace cio_lio::core  {
         double map_update_min_rotation = 2.0;
         double pose_cov_sigma = 0.05;
         double pose_cov_dt_sigma = 0.003;
+        double min_imu_dt = 1e-4;
+        double max_imu_dt = 0.1;
+        double max_imu_accel = 100.0;
+        double max_imu_gyro = 35.0;
         // --- experimental: off in the standard, or read only by the bench ---
         double velocity_filter_gain = 1.0;
         bool map_young_cell_fallback = false;
@@ -278,6 +285,10 @@ namespace cio_lio::core  {
    *  effective before the first LiDAR scan. */
   void setInitialState(const Sophus::SO3d& attitude, const Eigen::Vector3d& velocity_body);
 
+  /** Reset all internal LIO state (map, pose/velocity states, biases, buffers, drift windows)
+   *  to freshly constructed state so the instance can restart without reallocation. */
+  void reset();
+
   /** Diagnostics only (ThreadedNode's stall watchdog): whether the internal state mutex could be taken right
    *  now. Uses try_lock, so it never blocks; the answer may be stale by the time it is read. */
   bool stateMutexFree();
@@ -342,6 +353,13 @@ namespace cio_lio::core  {
   PreprocessedFrame preprocess(const Vector3dVector& scan, const TimestampVector& timestamps,
                                const std::stop_token& stop = {});
 
+  /** Extrinsic-transforming overload of preprocess(): transforms raw points from lidar frame
+   *  to base frame using extrinsic_lidar2base before clipping, deskewing, and downsampling. */
+  PreprocessedFrame preprocess(const Sophus::SE3d& extrinsic_lidar2base,
+                               const Vector3dVector& scan,
+                               const TimestampVector& timestamps,
+                               const std::stop_token& stop = {});
+
   /**
    * Task 34: second half of register_scan() -- ICP alignment against the current map (skipped if the map is
    * still empty), pose-delta gating, lidar_state/imu_state/poses_with_timestamps commit, and the map update. A
@@ -371,8 +389,13 @@ private:
   /** First-scan path: stamps state, optionally seeds the map, logs the pose. */
   Vector3dVector bootstrap_first_scan(const Vector3dVector& scan, const Nsec current_lidar_time);
 
+  /** Add an IMU measurement already expressed in base frame (caller must hold _state_mutex). */
+  void add_imu_measurement_locked(const ImuControl& base_imu);
+
   /** True if odometry initialization has been completed. */
   bool _initialized = false;
+  bool m_warned_skip_till_first_lidar = false;
+  bool m_warned_imu_too_close = false;
 
   /** Timestamp of the most recent real IMU measurement. */
   Nsec _last_real_imu_time{0};

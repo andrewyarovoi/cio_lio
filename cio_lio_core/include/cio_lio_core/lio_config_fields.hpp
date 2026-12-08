@@ -121,6 +121,17 @@ void visitConfigFields(Visitor&& visit) {
                           "Compute the pose covariance (registration + IMU of the deskew + drift windows) and publish "
                           "it with the odometry; never changes the trajectory.",
                           false, true});
+  visit(ConfigField<double>{"imu_integration_max_gap", &Config::imu_integration_max_gap, TUNING,
+                            "Max LiDAR scan gap [s] for accelerometer position integration; larger gaps fall back "
+                            "to constant-velocity position with IMU orientation (0 disables).",
+                            0.0, 10.0});
+  visit(ConfigField<double>{"min_lidar_dt", &Config::min_lidar_dt, TUNING,
+                            "Minimum timestamp delta [s] between consecutive LiDAR scans; closer or out-of-order "
+                            "scans are skipped (0 disables).",
+                            0.0, 1.0});
+  visit(ConfigField<double>{"max_lidar_gap", &Config::max_lidar_gap, TUNING,
+                            "Maximum timestamp gap [s] between consecutive LiDAR scans before rejecting a scan.",
+                            0.1, 60.0});
 
   // --- expert ---
   visit(ConfigField<double>{"residual_sigma", &Config::residual_sigma, EXPERT,
@@ -154,6 +165,20 @@ void visitConfigFields(Visitor&& visit) {
   visit(ConfigField<double>{"pose_cov_dt_sigma", &Config::pose_cov_dt_sigma, EXPERT,
                             "Sigma [s] of the IMU-LiDAR time offset in the IMU term (deskew) of the pose covariance.",
                             0.0, 1.0});
+  visit(ConfigField<double>{"min_imu_dt", &Config::min_imu_dt, EXPERT,
+                            "Minimum timestamp delta [s] between consecutive IMU samples; closer or out-of-order "
+                            "samples are skipped (0 disables).",
+                            0.0, 0.1});
+  visit(ConfigField<double>{"max_imu_dt", &Config::max_imu_dt, EXPERT,
+                            "Maximum single-step IMU dt [s] for accelerometer/gyro integration; larger IMU gaps "
+                            "coast without acceleration (0 disables).",
+                            0.0, 5.0});
+  visit(ConfigField<double>{"max_imu_accel", &Config::max_imu_accel, EXPERT,
+                            "Maximum raw IMU acceleration norm [m/s^2]; larger spikes are dropped (0 disables).",
+                            0.0, 1000.0});
+  visit(ConfigField<double>{"max_imu_gyro", &Config::max_imu_gyro, EXPERT,
+                            "Maximum raw IMU angular velocity norm [rad/s]; larger spikes are dropped (0 disables).",
+                            0.0, 1000.0});
 
   // --- experimental ---
   visit(ConfigField<double>{"velocity_filter_gain", &Config::velocity_filter_gain, EXPERIMENTAL,

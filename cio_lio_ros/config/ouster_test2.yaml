@@ -1,0 +1,44 @@
+# Configuration for UniSLAM Test2 bag (Ouster OS1-32 + IMU, best-effort PointCloud2 QoS)
+#
+# Online:
+#   ros2 launch cio_lio_ros odometry.launch.py config_file:=$(ros2 pkg prefix cio_lio_ros)/share/cio_lio_ros/config/ouster_test2.yaml
+# Offline:
+#   ros2 launch cio_lio_ros odometry.launch.py mode:=offline bag_path:=~/Desktop/UniSLAM/bags/Test2 config_file:=$(ros2 pkg prefix cio_lio_ros)/share/cio_lio_ros/config/ouster_test2.yaml
+
+# --- inputs ---
+imu_topic: /ouster/imu
+lidar_topic: /ouster/points
+
+# --- frames & TF ---
+odom_frame: odom
+base_frame: os_sensor                 # default child frame: odom -> os_sensor
+publish_in_body_frame: false          # set true to publish odom/TF/cloud in body_frame ("body") instead
+body_frame: body
+# extrinsic_base2body_quat_xyzw_xyz: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+publish_odom_tf: true                 # broadcast TF odom_frame <-> child frame
+invert_odom_tf: false                 # set true to flip TF direction (child -> odom)
+
+# --- extrinsics (from Test2 /tf_static: os_sensor -> os_lidar and os_sensor -> os_imu) ---
+extrinsic_lidar2base_quat_xyzw_xyz: [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.03618]
+extrinsic_imu2base_quat_xyzw_xyz: [0.0, 0.0, 0.0, 1.0, 0.006253, -0.011775, 0.007645]
+
+# --- LiDAR & robustness ---
+lidar_reliable_qos: false             # Test2 records BEST_EFFORT QoS on /ouster/points
+deskew: true
+min_range: 1.0
+max_range: 100.0
+min_lidar_dt: 0.02                    # drop out-of-order or artificially close scans (< 20 ms)
+imu_integration_max_gap: 0.25         # transition position to constant velocity if scan gap > 0.25 s
+lidar_timestamps:
+  force_relative: true                # Ouster per-point 't' is relative offset [ns] from scan start
+
+# --- initialization & compute ---
+initialization_phase: true
+max_num_threads: 2
+
+# --- optional output topics (all disabled by default to save CPU/bandwidth) ---
+publish_deskewed_scan: false          # cio_lio/frame (deskewed cloud in body/base frame)
+publish_local_map: false              # cio_lio/local_map
+publish_map_markers: false            # cio_lio/markers
+publish_lidar_acceleration: false     # cio_lio/lidar_acceleration
+

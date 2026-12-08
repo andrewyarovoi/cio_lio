@@ -110,7 +110,7 @@ if(CIO_LIO_MAP_BUILD_AMENT_PACKAGE)
   # original `NOT CIO_LIO_FETCH_CONTENT_DEPS` gate. In FetchContent mode,
   # downstream packages fall back to add_subdirectory-ing this package's
   # sources directly (see cio_lio_core/CMakeLists.txt).
-  if(NOT CIO_LIO_MAP_FETCH_CONTENT_DEPS AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.23")
+  if(NOT CIO_LIO_MAP_USED_FETCH_CONTENT AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.23")
     install(
       TARGETS cio_lio_map bonxai_core
       EXPORT cio_lio_mapTargets

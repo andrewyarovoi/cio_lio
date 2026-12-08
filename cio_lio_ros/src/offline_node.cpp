@@ -59,6 +59,7 @@ public:
   std::unique_ptr<utils::BufferableBag> bag;
 
   BagProgressPublisher::SharedPtr bag_progress_publisher;
+  bool m_publish_bag_progress = true;
 
   float total_bag_msgs = 0;
   float processed_bag_msgs = 0;
@@ -68,6 +69,7 @@ public:
       : ThreadedNode("cio_lio_offline_node", options), bag_start_time(std::chrono::steady_clock::now()) {
     // bag reading
     const tf2::Duration skip_to_time = tf2::durationFromSec(node->declare_parameter<double>("skip_to_time", 0.0));
+    m_publish_bag_progress = node->declare_parameter<bool>("publish_bag_progress", m_publish_bag_progress);
     bag = std::make_unique<utils::BufferableBag>(node->declare_parameter<std::string>("bag_path"),
                                                  std::make_shared<utils::BufferableBag::TFBridge>(node),
                                                  init_truth_topic.empty()
@@ -76,10 +78,15 @@ public:
                                                  skip_to_time);
     checkParameterOverrides();
     total_bag_msgs = bag->message_count();
-    bag_progress_publisher = node->create_publisher<std_msgs::msg::Float32MultiArray>("cio_lio/bag_progress", 10);
+    if (m_publish_bag_progress) {
+      bag_progress_publisher = node->create_publisher<std_msgs::msg::Float32MultiArray>("cio_lio/bag_progress", 10);
+    }
   }
 
   void publish_bag_progress() const {
+    if (!m_publish_bag_progress || !bag_progress_publisher) {
+      return;
+    }
     const auto now = std::chrono::steady_clock::now();
     const float elapsed_seconds = std::chrono::duration<float>(now - bag_start_time).count();
 
@@ -100,9 +107,14 @@ public:
   void run() {
     while (rclcpp::ok() && !bag->finished()) {
       {
-        if (lidar_buffer.size() >= 0.9 * max_lidar_buffer_size) {
+        size_t buffered_scans = 0;
+        {
+          std::lock_guard<std::mutex> lock(buffer_mutex);
+          buffered_scans = lidar_buffer.size();
+        }
+        if (buffered_scans >= 0.9 * max_lidar_buffer_size) {
           RCLCPP_WARN_STREAM_ONCE(node->get_logger(),
-                                  "Lidar buffer size: " << lidar_buffer.size()
+                                  "Lidar buffer size: " << buffered_scans
                                                         << ", max_lidar_buffer_size: " << max_lidar_buffer_size
                                                         << ", throttling the bag reading thread as it's too fast.\n");
           // this is a hack. can be improved
